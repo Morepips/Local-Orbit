@@ -312,7 +312,7 @@ struct ChatReply {
 }
 
 #[derive(Deserialize)]
-struct AgentChatResponse {
+struct AgentChatResponse { #[serde(default)] usage: Option<Value>, #[serde(default)] timings: Option<Value>,
     choices: Vec<AgentChatChoice>,
 }
 
@@ -322,7 +322,7 @@ struct AgentChatChoice {
 }
 
 #[derive(Serialize)]
-struct AgentReply {
+struct AgentReply { stats: Value,
     message: Value,
     content: String,
     tool_calls: Vec<AgentToolCall>,
@@ -1389,7 +1389,7 @@ async fn agent_chat(
     }
     let tools = tool_definitions();
     let url = api_url(&endpoint, "chat/completions")?;
-    let response = client()?.post(url).timeout(Duration::from_secs(180)).json(&json!({"model":model,"messages":messages,"tools":tools,"tool_choice":"auto","stream":false,"chat_template_kwargs":{"enable_thinking":false}})).send().await.map_err(|e| format!("Could not reach local AI: {e:?}"))?;
+    let chat_started = Instant::now(); let response = client()?.post(url).timeout(Duration::from_secs(180)).json(&json!({"model":model,"messages":messages,"tools":tools,"tool_choice":"auto","stream":false,"chat_template_kwargs":{"enable_thinking":false}})).send().await.map_err(|e| format!("Could not reach local AI: {e:?}"))?;
     if !response.status().is_success() {
         let status = response.status();
         let detail = response.text().await.unwrap_or_default();
@@ -1439,7 +1439,7 @@ async fn agent_chat(
         serde_json::from_str::<Value>(&call.function.arguments)
             .map_err(|_| "The model returned invalid tool arguments.".to_string())?;
     }
-    Ok(AgentReply {
+    let stats = json!({"usage": result.usage, "timings": result.timings, "elapsed_ms": chat_started.elapsed().as_millis() as u64}); Ok(AgentReply { stats,
         message,
         content,
         tool_calls: calls,

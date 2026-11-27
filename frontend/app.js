@@ -35,6 +35,20 @@ let desktopEnabled = false;
 let activeWorkCount = 0;
 let activeAssistantPlaceholder = null;
 let mouseOverlayToken = 0;
+let turnStats = { prompt: 0, gen: 0, genSeconds: 0, rounds: 0 };
+function recordTurnStats(stats) {
+  if (!stats) return;
+  const usage = stats.usage || {}; const timings = stats.timings || {};
+  const gen = Number(usage.completion_tokens ?? timings.predicted_n ?? 0) || 0;
+  const prompt = Number(usage.prompt_tokens ?? timings.prompt_n ?? 0) || 0;
+  const genSeconds = timings.predicted_ms ? Number(timings.predicted_ms) / 1000 : (Number(stats.elapsed_ms) || 0) / 1000;
+  turnStats.prompt += prompt; turnStats.gen += gen; turnStats.genSeconds += genSeconds; turnStats.rounds += 1;
+}
+function turnStatsLabel() {
+  if (!turnStats.rounds || !turnStats.gen) return '';
+  const speed = turnStats.genSeconds > 0 ? Math.round(turnStats.gen / turnStats.genSeconds) + ' tok/s · ' : '';
+  return ((performance.now() - (window.turnT0 || performance.now())) / 1000).toFixed(1) + 's total · ' + speed + turnStats.gen.toLocaleString() + ' tokens out · ' + turnStats.prompt.toLocaleString() + ' tokens in · ' + turnStats.rounds + (turnStats.rounds === 1 ? ' model call' : ' model calls');
+}
 let workspaceFollowBottom = true;
 let workspaceScrollFrame = 0;
 const starterSkills = [
@@ -649,7 +663,7 @@ async function runAgent(placeholder, generation) {
       throw error;
     }
     if (generation !== conversationGeneration) return;
-    if (!response.tool_calls?.length) {
+    recordTurnStats(response.stats); if (!response.tool_calls?.length) {
       const content = response.content || 'The model returned no final message.';
       messages.push(response.message);
       if (hasToolActivity) {
@@ -961,13 +975,13 @@ async function sendMessage() {
   const placeholder = addMsg('assistant', 'Thinking…');
   activeAssistantPlaceholder = placeholder; setSendButtonWorking(true);
   const generation = ++conversationGeneration;
-  const turnStartedAt = performance.now();
+  const turnStartedAt = performance.now(); window.turnT0 = turnStartedAt; turnStats = { prompt: 0, gen: 0, genSeconds: 0, rounds: 0 };
   try {
     await runAgent(placeholder, generation);
     if (generation === conversationGeneration) {
       const seconds = Math.max(1, Math.round((performance.now() - turnStartedAt) / 1000));
       const meta = document.createElement('div'); meta.className = 'turn-meta'; meta.textContent = 'Worked for ' + seconds + 's';
-      placeholder.before(meta);
+      placeholder.before(meta); const statText = turnStatsLabel(); if (statText) { const stat = document.createElement('div'); stat.className = 'turn-meta'; stat.textContent = statText; placeholder.after(stat); }
     }
     $('activityStatus').textContent = 'Reply received from ' + selectedModel;
   } catch (error) {
