@@ -1,0 +1,36 @@
+# Security notes
+
+## Current boundary
+
+The model connection is limited to an OpenAI-compatible HTTP endpoint on the same computer. The app does not accept a cloud API key or save a credential. Rust validates loopback hostnames/IPs, bypasses system proxies for these local requests, uses request timeouts, and refuses HTTP redirects. The frontend has no direct filesystem or shell plugin access; narrow Rust commands expose file and terminal operations under the selected composer access profile.
+
+Appearance, local endpoint/model selection, and access preference are stored in the app's local browser storage. Regular chat history is also stored locally so it can be reopened; use Delete all history to remove it from Jarvis. Incognito chats are never written to history and are discarded when the app closes. Full access restores automatically on future launches until switched back to Ask. Desktop tools follow the saved access mode, so Ask still requires per-action approval and Full runs requested actions automatically.
+
+Prompts and the current chat context are sent to the configured local model service when the user sends a message. Agent activity is kept in memory only. Appearance preferences (theme, font, sizing, bubble styling, and a resized background image), plus regular chat history, are stored in local app storage. File contents and terminal output are sent to the configured local model as tool results. Deleting history removes it from Jarvis but does not claim a secure forensic erase of the storage device.
+
+## Agent tools
+
+- **Ask before actions** is the default. The model can request a tool, but Jarvis shows its input and waits for per-action approval before invoking Rust.
+- **Full access** requires an explicit first confirmation and is remembered across launches until switched back to Ask. It automatically runs model-requested file, terminal, and desktop tools with the current user's permissions. Use only with a trusted model; untrusted files or prompts can steer it toward harmful actions.
+- File listing and reading accept absolute paths or paths relative to the user's home directory. Reads are limited to 512 KB (tool output is truncated at 48 KB). Writes are limited to 512 KB, reject symbolic-link targets, and require an existing parent directory.
+- Terminal commands start in the user's home folder unless another working directory is specified. They execute as the current user and can access files elsewhere, launch programs, or use the network. A command has a three-minute limit; the selected access profile does not create an OS sandbox.
+- Agent tools use OpenAI-compatible tool calling. If a model rejects tool calling, Jarvis falls back to plain chat for that turn.
+- Desktop tools follow the saved Ask or Full access mode. Ask requires approval per tool action; Full runs requested actions automatically. There is no separate desktop permission prompt. Agent activity shows the active state and a Stop control.
+- Screen captures are sent to the configured local model endpoint. Images stay in memory and are omitted from saved chat history.
+- Screen capture, mouse movement, click, and vertical scroll are supported. Keyboard control and drag gestures are not. Ask mode requests approval for each computer-use tool call. Full access runs requested computer-use actions automatically; there is no second desktop permission prompt.
+- Desktop Stop pauses screen and mouse tools for the current app run, cancels active agent work, and clears screenshot previews and image context. A saved Ask or Full access mode re-enables desktop tools on the next launch under that mode's approval rules.
+- Mouse coordinates are based on a screenshot preview of the selected display. Each move/click requires the latest capture ID; coordinate captures are consumed on use, expire after 30 seconds, and are rejected if the captured display geometry has changed. Windows cursor placement uses native desktop coordinates and DPI awareness.
+
+## Important limits
+
+“Localhost” is a boundary, not a guarantee that the model service is trustworthy. Any software listening on the configured loopback port can receive prompts. Do not expose an unauthenticated local model router to your network. The model can return inaccurate or malicious text; Jarvis renders it as plain text and does not execute it.
+
+This early build compiles, but has not received an independent security review. Do not use it for sensitive workflows yet.
+
+## Computer-use review notes
+
+- Manually verify screen capture and mouse coordinate mapping across multiple monitors, different scaling factors, rotated displays, and display reconfiguration.
+- Add security-focused tests for screen permissions, coordinate mapping, screenshot lifetime, Stop behavior, and approval enforcement.
+- The app does not provide OS-level isolation. An enabled mouse action can affect any visible application, and a local model endpoint may be exposed by other software on the computer.
+- Add cloud providers only after putting credentials in the operating system credential store and clearly disclosing where prompts go.
+

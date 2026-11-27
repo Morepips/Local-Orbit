@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111318">
+  <title>Jarvis — AI workspace</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-theme="midnight">
+  <div class="app">
+    <header class="topbar" data-tauri-drag-region>
+      <div class="titlebar-nav" role="group" aria-label="Navigation">
+        <button class="titlebar-button" type="button" data-action="toggle-sidebar" aria-label="Hide sidebar" title="Hide sidebar" aria-pressed="true">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3" width="15" height="14" rx="2"></rect><path d="M7.5 3v14"></path></svg>
+        </button>
+        <button class="titlebar-button" id="navBack" type="button" data-action="navigate-back" aria-label="Back" title="Back" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12.5 4.5-5.5 5.5 5.5 5.5"></path></svg></button>
+        <button class="titlebar-button" id="navForward" type="button" data-action="navigate-forward" aria-label="Forward" title="Forward" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m7.5 4.5 5.5 5.5-5.5 5.5"></path></svg></button>
+      </div>
+      <nav class="app-menubar" aria-label="Application menu">
+        <div class="app-menu-wrap"><button class="app-menu-trigger" data-action="toggle-app-menu" data-menu="fileMenu" aria-haspopup="menu" aria-expanded="false">File</button><div class="app-menu hide" id="fileMenu" role="menu" aria-label="File">
+          <button role="menuitem" data-action="new-window">New window</button>
+          <button role="menuitem" data-action="new-chat">New conversation <span>Ctrl+N</span></button>
+          <button role="menuitem" data-action="clear">Clear current chat</button>
+          <button role="menuitem" data-action="wipe-history">Delete all history…</button>
+          <div class="menu-separator"></div><button role="menuitem" data-action="window-close">Quit Jarvis</button>
+        </div></div>
+        <div class="app-menu-wrap"><button class="app-menu-trigger" data-action="toggle-app-menu" data-menu="editMenu" aria-haspopup="menu" aria-expanded="false">Edit</button><div class="app-menu hide" id="editMenu" role="menu" aria-label="Edit">
+          <button role="menuitem" data-action="copy-last-response">Copy last response</button>
+          <button role="menuitem" data-action="focus-prompt">Focus message box</button>
+        </div></div>
+        <div class="app-menu-wrap"><button class="app-menu-trigger" data-action="toggle-app-menu" data-menu="viewMenu" aria-haspopup="menu" aria-expanded="false">View</button><div class="app-menu hide" id="viewMenu" role="menu" aria-label="View">
+          <button role="menuitem" data-action="navigate:chat">Chat</button>
+          <button role="menuitem" data-action="navigate:agent">Activity</button>
+          <div class="menu-separator"></div><button role="menuitem" data-action="settings:appearance">Appearance</button>
+          <button role="menuitem" data-action="settings:providers">AI providers</button>
+        </div></div>
+        <div class="app-menu-wrap"><button class="app-menu-trigger" data-action="toggle-app-menu" data-menu="helpMenu" aria-haspopup="menu" aria-expanded="false">Help</button><div class="app-menu hide" id="helpMenu" role="menu" aria-label="Help">
+          <button role="menuitem" data-action="show-shortcuts">Keyboard shortcuts</button>
+          <button role="menuitem" data-action="show-about">About Jarvis</button>
+        </div></div>
+      </nav>
+      <div class="crumb">Jarvis <span>/</span> <strong id="crumbTitle">New conversation</strong></div>
+      <div class="window-controls" aria-label="Window controls">
+        <button type="button" data-action="window-minimize" aria-label="Minimize window" title="Minimize">−</button>
+        <button type="button" data-action="window-toggle-maximize" aria-label="Maximize or restore window" title="Maximize or restore">□</button>
+        <button type="button" class="window-close" data-action="window-close" aria-label="Close Jarvis" title="Close">×</button>
+      </div>
+    </header>
+    <nav class="rail" aria-label="Main navigation">
+      <div class="brand" aria-label="Jarvis"><img src="./brand-mark.svg" alt=""></div>
+      <button class="railbtn active" title="Chat" data-action="navigate:chat">⌂</button>
+      <button class="railbtn" title="Activity" data-action="navigate:agent">≡</button>
+      <div class="railspacer"></div>
+      <button class="railbtn" title="Settings" data-action="settings:appearance">⚙</button>
+      <div class="avatar">TY</div>
+    </nav>
+    <aside class="sidebar">
+      <div class="sidehead"><div class="wordmark">jarvis<span>workspace</span></div></div>
+      <button class="newchat" data-action="new-chat"><b>＋</b>New conversation</button>
+      <div class="sectionlabel">Workspace</div>
+      <button class="navrow selected" data-action="navigate:chat"><i>◉</i>Chat</button>
+      <button class="navrow" data-action="navigate:agent"><i>≡</i>Activity</button>
+      <div class="history-head"><div class="sectionlabel recent-label">History</div><button class="history-clear" data-action="wipe-history" title="Delete all chat history" aria-label="Delete all chat history">Clear</button></div>
+      <div class="recent" id="history"><div class="empty">Your chats will appear here.</div></div>
+      <div class="sidebottom">
+        <div class="sectionlabel">AI CONNECTION</div>
+        <div class="connection"><span class="dot"></span><span id="connectionName">Local setup · not connected</span></div>
+        <button class="navrow connection-action" data-action="settings:providers"><i>＋</i>Connect a model</button>
+      </div>
+    </aside>
+    <main class="main">
+      <section class="workspace" id="workspace">
+        <div class="welcome" id="welcome">
+          <div class="welcome-mark" aria-hidden="true"><img src="./brand-mark.svg" alt=""></div>
+          <div class="eyebrow">YOUR PRIVATE AI WORKSPACE</div>
+          <h1>What can we <em>figure out?</em></h1>
+          <p>Ask a question, work through an idea, or give Jarvis a task. It can use your local model, files, terminal, and desktop with the access mode you choose.</p>
+          <div class="suggestions" aria-label="Try a prompt">
+            <button class="suggestion" data-prompt="Help me plan this task, then work through it step by step and verify the result.">Plan and finish a task <span>↗</span></button>
+            <button class="suggestion" data-prompt="Help me understand this error and suggest the smallest safe fix.">Understand an error <span>↗</span></button>
+            <button class="suggestion" data-prompt="Look at the current desktop and help me complete what I’m doing.">Work with my desktop <span>↗</span></button>
+          </div>
+          <div class="welcome-privacy" id="welcomePrivacy"><span class="privacy-dot"></span>History is on · chats saved locally</div>
+          <div class="cards">
+            <button class="card" data-action="settings:providers"><span class="cardicon">◉</span><b>Local model</b><span>See your endpoint and available models.</span></button>
+            <button class="card" data-action="navigate:agent"><span class="cardicon">≡</span><b>Activity</b><span>See desktop controls and recent actions.</span></button>
+            <button class="card" data-action="settings:appearance"><span class="cardicon">✧</span><b>Personalize</b><span>Set a theme, typeface, and workspace feel.</span></button>
+          </div>
+        </div>
+        <div class="messages" id="messages"></div>
+        <section class="page hide" id="agentPage">
+          <div class="eyebrow">YOUR DESKTOP SESSION</div><h1>Activity</h1>
+          <p class="pageintro">Recent model requests, tool actions, and errors from this session.</p>
+          <div class="activityhead"><h2>Recent actions</h2><button class="subtle" data-action="clear-activity">Clear</button></div>
+          <div id="activityLog" class="activitylog"><div class="empty">No activity yet. Send a message to see tool steps here.</div></div>
+        </section>
+      </section>
+      <div class="composerwrap" id="composerWrap">
+        <div class="composer"><div class="composearea">
+          <textarea id="prompt" rows="1" placeholder="Work with Jarvis…" aria-label="Work with Jarvis"></textarea>
+        </div><div class="tools">
+          <div class="access-control"><button class="access-mode" id="accessModeButton" aria-haspopup="menu" aria-expanded="false" data-action="toggle-access-menu"><span class="plus">＋</span><span id="accessModeLabel">Ask before actions</span><span class="chevron">⌄</span></button>
+            <div class="access-menu hide" id="accessMenu" role="menu"><button data-action="access:ask" role="menuitem"><b>Ask before actions</b><span>Review each tool request.</span></button><button data-action="access:full" role="menuitem"><b>Full access</b><span>Run requested tools automatically; remember this choice until you switch back.</span></button><button class="desktop-toggle" id="desktopControlToggle" data-action="toggle-desktop-control" role="menuitem" aria-pressed="true"><b>Desktop control on</b><span>Allow screen and mouse actions for this session.</span></button></div>
+          </div>
+          <button class="incognito-toggle" id="incognitoToggle" data-action="toggle-incognito" role="switch" aria-checked="false" title="Incognito chats are not saved and are cleared when Jarvis closes">◉ Incognito</button>
+          <div class="toolspacer"></div><span class="mode" id="activityStatus" role="status" aria-live="polite">Ready when you are</span><select id="modelPicker" class="provider model-picker" aria-label="Active model"><option value="">Loading models…</option></select><button class="send" id="sendButton" data-action="send" title="Send">↑</button>
+        </div></div>
+        <div class="composerhint">Chat and approved tool results go to the AI endpoint shown in AI providers.</div>
+      </div>
+    </main>
+  </div>
+  <div class="drawer" id="drawer" aria-hidden="true">
+    <section class="panel" role="dialog" aria-modal="true" aria-labelledby="panelTitle">
+      <div class="panelhead"><div><div class="eyebrow">PREFERENCES</div><h2 id="panelTitle">Appearance</h2></div><button class="close" data-action="close-settings" aria-label="Close settings">×</button></div>
+      <nav class="tabs" aria-label="Settings sections">
+        <button class="tab" data-tab="providers" data-action="settings:providers">AI providers</button><button class="tab active" data-tab="appearance" data-action="settings:appearance">Appearance</button><button class="tab" data-tab="privacy" data-action="settings:privacy">Privacy</button><button class="tab" data-tab="learning" data-action="settings:learning">Skills &amp; memory</button>
+      </nav>
+      <div class="pane hide" id="pane-providers"><div class="setting"><b>Connect an AI service</b><p>OpenAI-compatible local endpoints are supported. Remote services and API keys are not supported in this build.</p></div><div class="setting"><b>Endpoint URL</b><input class="textinput" id="endpoint" value="" placeholder="http://localhost:1234/v1" autocomplete="off" spellcheck="false" aria-label="Endpoint URL"><label class="fieldlabel" for="model">Model</label><select class="select model-select" id="model" aria-label="Choose a model"></select><button class="actionbtn" data-action="connect">Connect and list models</button></div><p class="notice">Local connections use HTTP loopback only. Prompts are sent to the endpoint shown here.</p></div>
+      <div class="pane hide" id="pane-appearance">
+        <div class="setting"><b>Color theme</b><p>Choose a complete color style. Your selection is saved on this device.</p><div class="themegrid" id="themeGrid">
+          <button class="themecard selected" data-theme-choice="midnight"><span class="preview midnight"></span><b>Midnight Mint</b></button>
+          <button class="themecard" data-theme-choice="nebula"><span class="preview nebula"></span><b>Nebula</b></button>
+          <button class="themecard" data-theme-choice="rose"><span class="preview rose"></span><b>Rose Quartz</b></button>
+          <button class="themecard" data-theme-choice="arctic"><span class="preview arctic"></span><b>Arctic</b></button>
+          <button class="themecard" data-theme-choice="moss"><span class="preview moss"></span><b>Moss Garden</b></button>
+          <button class="themecard" data-theme-choice="ember"><span class="preview ember"></span><b>Solar Ember</b></button>
+          <button class="themecard" data-theme-choice="oled"><span class="preview oled"></span><b>OLED Black</b></button>
+          <button class="themecard" data-theme-choice="glass"><span class="preview glass"></span><b>Liquid Glass</b></button>
+          <button class="themecard" data-theme-choice="light"><span class="preview daylight"></span><b>Daylight</b></button>
+          <button class="themecard" data-theme-choice="glass-light"><span class="preview glass-light"></span><b>Glass Dawn</b></button>
+        </div></div>
+        <div class="setting"><div class="settingtop"><div><b>Interface font</b><p>Uses fonts installed on your computer.</p></div><select class="select" id="fontPicker"><option value="system">System · Segoe UI</option><option value="aptos">Aptos</option><option value="arial">Arial</option><option value="georgia">Georgia</option><option value="mono">Cascadia Code</option></select></div></div>
+        <div class="setting"><div class="settingtop"><div><b>Text size</b><p>Adjust the reading size throughout chat.</p></div><output id="textSizeValue">14 px</output></div><input class="range full" id="textSize" type="range" min="12" max="19" step="1" value="14"></div>
+        <div class="setting"><b>Window surface</b><p>Keep the desktop subtly visible through Liquid Glass. Higher opacity makes the background less visible.</p><div class="controlrow"><label for="opacity">Surface opacity</label><output id="opacityValue">97%</output></div><input class="range full" id="opacity" type="range" min="92" max="100" value="97"><div class="controlrow"><label for="blur">Glass blur</label><output id="blurValue">22 px</output></div><input class="range full" id="blur" type="range" min="0" max="36" value="22"></div>
+        <div class="setting"><b>Chat bubbles</b><p>Pick a bubble color and corner shape.</p><div class="bubblecolors"><button class="colorchoice" aria-label="Mint bubble" data-bubble="#253a34" style="--chip:#253a34"></button><button class="colorchoice" aria-label="Violet bubble" data-bubble="#332d4a" style="--chip:#332d4a"></button><button class="colorchoice" aria-label="Rose bubble" data-bubble="#492e3b" style="--chip:#492e3b"></button><button class="colorchoice" aria-label="Blue bubble" data-bubble="#26384b" style="--chip:#26384b"></button><input type="color" id="bubbleColor" value="#253a34" aria-label="Custom bubble color"></div><div class="controlrow"><label for="bubbleShape">Bubble shape</label><select class="select" id="bubbleShape"><option value="14">Soft</option><option value="8">Compact</option><option value="22">Rounded</option><option value="30">Pillowy</option></select></div></div>
+        <div class="setting"><b>App background image</b><p>Cover the app interior while keeping its window frame and panel borders visible. The image stays on this device.</p><input class="textinput" type="file" accept="image/*" id="backgroundFile"><div class="controlrow"><label for="backgroundFit">Image fit</label><select class="select" id="backgroundFit"><option value="cover">Fill app window</option><option value="contain">Show whole image</option><option value="100% 100%">Stretch to window</option></select></div><div class="controlrow"><label for="backgroundBlur">Wallpaper blur</label><output id="backgroundBlurValue">8 px</output></div><input class="range full" id="backgroundBlur" type="range" min="0" max="24" step="1" value="8"><div class="settingtop" style="margin-top:14px"><div><b>Smart readability</b><p>Automatically tint the wallpaper to suit your theme and keep text clear.</p></div><button class="switch" id="smartBackground" data-action="toggle-smart-background" role="switch" aria-checked="true" aria-label="Smart background readability"><span></span></button></div><button class="subtle" data-action="clear-background">Remove background</button></div>
+        <button class="subtle reset" data-action="reset-appearance">Reset appearance</button>
+      </div>
+      <div class="pane hide" id="pane-privacy">
+        <div class="setting"><div class="settingtop"><div><b>Incognito chat</b><p>Keep this conversation out of Jarvis history. Its messages stay in memory until you leave Incognito or close Jarvis, then are cleared.</p></div><button class="switch" id="privacyIncognitoToggle" data-action="toggle-incognito" role="switch" aria-checked="false" aria-label="Incognito chat"></button></div></div>
+        <div class="setting"><div class="settingtop"><div><b>Save regular chat history</b><p>When off, new regular chats stay only in memory for this session. Existing saved chats remain until you delete them.</p></div><button class="switch" id="historySavingToggle" data-action="toggle-history-saving" role="switch" aria-checked="true" aria-label="Save regular chat history"></button></div><button class="danger" data-action="wipe-history">Delete all saved history and clear current chat</button></div>
+        <div class="setting"><b>What is stored on this device</b><p>Jarvis stores regular chat history (when enabled), appearance, model endpoint and selection, access preference, skills, and optional personal memory in this app’s local storage. Incognito messages are not written to that history.</p></div>
+        <div class="setting"><b>What is sent to your model</b><p>Your messages, enabled personal memory, screen captures, and results from tools you approve are sent to the endpoint shown in AI providers. This build accepts local computer endpoints only. The model service may keep its own logs; check its settings separately.</p></div>
+        <div class="setting"><b>Clear this conversation</b><p>Remove the current conversation from History and clear its in-memory context.</p><button class="danger" data-action="clear">Delete current chat</button></div>
+        <p class="notice">Deleting history removes it from Jarvis’s local app storage. It does not securely overwrite storage media or erase any copies kept by your model service.</p>
+        <p class="notice">Full access lets Jarvis run tools without a prompt each time. If Full access was your saved preference, it is restored when Jarvis starts; switch back to Ask before actions any time.</p>
+      </div>
+      <div class="pane hide" id="pane-learning">
+        <div class="setting"><div class="settingtop"><div><b>Personal memory</b><p>Optional notes you choose to teach Jarvis. Stored on this device; sent to your configured model only when enabled.</p></div><button class="switch" id="memoryEnabled" data-action="toggle-memory" role="switch" aria-checked="false" aria-label="Enable personal memory"><span></span></button></div><textarea class="textinput" id="memoryText" rows="5" maxlength="6000" placeholder="Preferences, accessibility needs, recurring context…"></textarea><p class="notice">Memory is opt-in, including for Incognito chats. Turn it off any time; delete the text to remove it from this device.</p></div>
+        <div class="setting"><b>Skills</b><p>Skills are reusable guidance. You choose which ones are active; Jarvis sends only skills relevant to each request so unrelated rules do not crowd out the task. Your current instructions take priority over a saved skill.</p><div id="skillList"></div><label class="fieldlabel" for="newSkillName">New skill name</label><input class="textinput" id="newSkillName" maxlength="60" placeholder="For example: My coding style"><label class="fieldlabel" for="newSkillInstructions">Instructions</label><textarea class="textinput" id="newSkillInstructions" rows="4" maxlength="6000" placeholder="Write the steps, preferences, or background Jarvis should follow…"></textarea><button class="subtle" data-action="add-skill">Add skill</button><button class="actionbtn" data-action="save-learning">Save skills &amp; memory</button></div>
+        <p class="notice">Skills and memory help guide the model; they do not change its underlying abilities. Keep secrets, passwords, and API keys out of them.</p>
+      </div>
+    </section>
+  </div>
+  <dialog class="full-access-dialog" id="fullAccessDialog" aria-labelledby="fullAccessTitle">
+    <div class="eyebrow">SESSION ACCESS</div><h2 id="fullAccessTitle">Enable Full access?</h2>
+    <p>Jarvis can read and change files anywhere your account can access, run terminal commands as you, and use screen and mouse control when your request needs it. Commands may access the network or affect files outside any project.</p>
+    <p>Full access runs model-requested tools without an approval prompt. Only use it with a model you trust. Requested actions and results remain visible in Activity.</p>
+    <p>This choice is remembered across launches until you switch back to Ask before actions.</p>
+    <div class="dialog-actions"><button class="subtle" data-action="cancel-full-access">Cancel</button><button class="actionbtn compact" data-action="confirm-full-access">Enable and remember</button></div>
+  </dialog>
+  <dialog class="full-access-dialog" id="wipeHistoryDialog" aria-labelledby="wipeHistoryTitle">
+    <div class="eyebrow">CHAT HISTORY</div><h2 id="wipeHistoryTitle">Delete all saved chats?</h2>
+    <p>This clears saved history and the current conversation from this device. This cannot be undone.</p>
+    <div class="dialog-actions"><button class="subtle" data-action="cancel-wipe-history">Cancel</button><button class="danger compact" data-action="confirm-wipe-history">Delete history</button></div>
+  </dialog>
+  <dialog class="full-access-dialog app-info-dialog" id="shortcutsDialog" aria-labelledby="shortcutsTitle">
+    <div class="eyebrow">HELP</div><h2 id="shortcutsTitle">Keyboard shortcuts</h2>
+    <div class="shortcut-list"><div><span>Send message</span><kbd>Enter</kbd></div><div><span>New line in a message</span><kbd>Shift+Enter</kbd></div><div><span>New conversation</span><kbd>Ctrl+N</kbd></div><div><span>Open settings</span><kbd>Ctrl+,</kbd></div><div><span>Close menu or dialog</span><kbd>Esc</kbd></div></div>
+    <div class="dialog-actions"><button class="actionbtn compact" data-action="close-info-dialog">Done</button></div>
+  </dialog>
+  <dialog class="full-access-dialog app-info-dialog" id="aboutDialog" aria-labelledby="aboutTitle">
+    <div class="eyebrow">YOUR LOCAL AI WORKSPACE</div><h2 id="aboutTitle">Jarvis</h2>
+    <p>Chat with your configured local model, organize conversations, and use desktop tools with the access level you choose.</p>
+    <div class="dialog-actions"><button class="actionbtn compact" data-action="close-info-dialog">Done</button></div>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="./app.js"></script>
+</body>
+</html>

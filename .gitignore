@@ -1,0 +1,7 @@
+target/
+work/
+node_modules/
+*.bak
+*.msi
+*.exe
+.env

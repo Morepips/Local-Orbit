@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-capability",
+  "description": "Jarvis window permissions. Agent tools are routed through explicit Rust commands and require per-action approval.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
+
