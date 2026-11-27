@@ -510,7 +510,7 @@ function createToolCard(call, needsApproval, container = null) {
   } finally {
     if (visualAction && overlayVisible && overlayToken === mouseOverlayToken) {
       await new Promise((resolve) => setTimeout(resolve, 450));
-      await invoke('set_mouse_overlay', { active: false, action: '', accent: mouseOverlayAccent }).catch(() => {});
+      await invoke('set_mouse_overlay', { active: true, action: 'Thinking about the next step', accent: mouseOverlayAccent }).catch(() => {}); setTimeout(() => { if (overlayToken === mouseOverlayToken) invoke('set_mouse_overlay', { active: false, action: '', accent: mouseOverlayAccent }).catch(() => {}); }, 45000);
     }
   }
 }function appendFreshScreenContext(call, capture, toolResult, note) {
