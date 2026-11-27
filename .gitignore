@@ -5,3 +5,10 @@ node_modules/
 *.msi
 *.exe
 .env
+*.log
+*.gguf
+*.safetensors
+skills/
+memory/
+data/
+settings.json
