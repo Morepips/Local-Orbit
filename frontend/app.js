@@ -1124,7 +1124,7 @@ document.addEventListener('click', (event) => {
     case 'window-minimize': invoke?.('minimize_main_window').catch((error) => toast('Could not minimize Jarvis: ' + String(error))); break;
     case 'window-toggle-maximize': invoke?.('toggle_maximize_main_window').catch((error) => toast('Could not resize Jarvis: ' + String(error))); break;
     case 'window-close': invoke?.('close_main_window').catch((error) => toast('Could not close Jarvis: ' + String(error))); break;
-    case 'approve-tool': decideTool(true); break;
+    case 'approve-tool': decideTool(true); break; case 'check-update': checkForUpdate(); break;
     case 'deny-tool': decideTool(false); break;
     case 'toggle-access-menu': toggleAccessMenu(); break;
     case 'toggle-nonstop': try { localStorage.setItem('jarvisNonStop', nonStopOn() ? '0' : '1'); } catch {} syncNonStopUi(); closeAccessMenu(); break; case 'access:ask': closeAccessMenu(); setAccessMode('ask'); break;
@@ -1190,4 +1190,13 @@ if (invoke) {
   setAccessMode(savedAccessPreference, true);
   invoke('agent_home_directory').then((path) => { homeDirectory = path; }).catch(() => {});
   connectProvider();
+}
+
+async function checkForUpdate() {
+  try {
+    toast('Checking for updates...');
+    const version = await invoke('check_for_update');
+    if (!version) { toast('You are on the latest version'); return; }
+    if (confirm('Version ' + version + ' is available. Install and restart?')) await invoke('install_update');
+  } catch (error) { toast('Update check failed: ' + String(error)); }
 }
