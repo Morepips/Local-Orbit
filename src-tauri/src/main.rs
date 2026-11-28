@@ -1879,6 +1879,7 @@ pub fn run() {
     #[cfg(windows)]
     let _ = enigo::set_dpi_awareness();
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let overlay = WebviewWindowBuilder::new(
                 app,
@@ -1906,6 +1907,8 @@ pub fn run() {
         .manage(AgentState::default())
         .manage(MouseOverlayState::default())
         .invoke_handler(tauri::generate_handler![
+            check_for_update,
+            install_update,
             new_main_window,
             minimize_main_window,
             toggle_maximize_main_window,
@@ -1956,4 +1959,26 @@ mod tests {
         assert!(build_youtube_search_url("  ").is_err());
         assert!(build_youtube_search_url(&"x".repeat(201)).is_err());
     }
+}
+
+#[tauri::command]
+async fn check_for_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let found = updater.check().await.map_err(|e| e.to_string())?;
+    Ok(found.map(|u| u.version))
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    if let Some(update) = updater.check().await.map_err(|e| e.to_string())? {
+        update
+            .download_and_install(|_, _| {}, || {})
+            .await
+            .map_err(|e| e.to_string())?;
+        app.restart();
+    }
+    Ok(())
 }
