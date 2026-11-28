@@ -1,0 +1,1 @@
+{"main-capability":{"identifier":"main-capability","description":"Local Orbit window permissions. Agent tools are routed through explicit Rust commands and require per-action approval.","local":true,"windows":["main"],"permissions":["core:default"]}}

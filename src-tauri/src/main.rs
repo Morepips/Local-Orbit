@@ -1,0 +1,1984 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use base64::Engine as _;
+#[cfg(not(windows))]
+use enigo::Coordinate;
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use reqwest::{redirect::Policy, Client};
+use screenshots::Screen;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use std::sync::mpsc;
+use std::{
+    collections::HashMap,
+    fs,
+    io::Read,
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use url::Url;
+use wait_timeout::ChildExt;
+#[cfg(windows)]
+use windows::core::PCWSTR;
+#[cfg(windows)]
+use windows::Win32::{
+    System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    },
+    System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED},
+    UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_NOREPEAT, VK_ESCAPE},
+    UI::{
+        Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+            IUIAutomationSelectionItemPattern, TreeScope_Children, TreeScope_Descendants,
+            UIA_InvokePatternId, UIA_SelectionItemPatternId,
+        },
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::{
+            PeekMessageW, SetCursorPos, MSG, PM_REMOVE, SW_SHOWNORMAL, WM_HOTKEY,
+        },
+    },
+};
+
+const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_TOOL_OUTPUT: usize = 48 * 1024;
+
+#[derive(Clone)]
+struct AgentState {
+    access_mode: Arc<Mutex<AccessMode>>,
+    computer_enabled: Arc<AtomicBool>,
+    active_monitor: Arc<Mutex<Option<u32>>>,
+    latest_capture: Arc<Mutex<Option<CaptureBounds>>>,
+    capture_sequence: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Serialize)]
+struct MouseOverlayData {
+    active: bool,
+    action: String,
+    accent: String,
+}
+
+struct MouseOverlayState(Mutex<MouseOverlayData>, std::sync::Arc<AtomicBool>);
+
+impl Default for MouseOverlayState {
+    fn default() -> Self {
+        Self(
+            Mutex::new(MouseOverlayData {
+                active: false,
+                action: String::new(),
+                accent: "#9be8c2".into(),
+            }),
+            std::sync::Arc::new(AtomicBool::new(false)),
+        )
+    }
+}
+
+#[tauri::command]
+fn get_mouse_overlay_state(
+    state: State<'_, MouseOverlayState>,
+) -> Result<MouseOverlayData, String> {
+    state
+        .0
+        .lock()
+        .map(|value| value.clone())
+        .map_err(|_| "Mouse overlay state is unavailable.".into())
+}
+
+#[tauri::command]
+fn set_mouse_overlay(
+    app: AppHandle,
+    state: State<'_, MouseOverlayState>,
+    active: bool,
+    action: String,
+    accent: String,
+) -> Result<(), String> {
+    let update = MouseOverlayData {
+        active,
+        action,
+        accent,
+    };
+    *state
+        .0
+        .lock()
+        .map_err(|_| "Mouse overlay state is unavailable.".to_string())? = update.clone();
+    state.1.store(active, Ordering::Release);
+    if !active {
+        if let Some(window) = app.get_webview_window("mouse-activity-overlay") {
+            window
+                .hide()
+                .map_err(|e| format!("Could not hide mouse activity indicator: {e}"))?;
+        }
+        return Ok(());
+    }
+    let window = app
+        .get_webview_window("mouse-activity-overlay")
+        .ok_or("Mouse activity overlay was not initialized at app startup.")?;
+    let agent = app.state::<AgentState>();
+    let monitor_id = *agent
+        .active_monitor
+        .lock()
+        .map_err(|_| "Desktop display selection is unavailable.".to_string())?;
+    if let Some(screen) = Screen::all()
+        .map_err(|e| format!("Could not locate the selected display: {e}"))?
+        .into_iter()
+        .find(|screen| {
+            monitor_id
+                .map(|id| screen.display_info.id == id)
+                .unwrap_or(screen.display_info.is_primary)
+        })
+    {
+        let d = screen.display_info;
+        let scale = d.scale_factor.max(0.1) as f64;
+        use tauri::{PhysicalPosition, PhysicalSize};
+        window
+            .set_position(PhysicalPosition::new(
+                (d.x as f64 * scale) as i32,
+                (d.y as f64 * scale) as i32,
+            ))
+            .map_err(|e| format!("Could not position the control frame: {e}"))?;
+        window
+            .set_size(PhysicalSize::new(
+                (d.width as f64 * scale) as u32,
+                (d.height as f64 * scale) as u32,
+            ))
+            .map_err(|e| format!("Could not size the control frame: {e}"))?;
+    }
+    window
+        .set_ignore_cursor_events(true)
+        .map_err(|e| format!("Could not make mouse activity indicator click-through: {e}"))?;
+    let _ = window.emit("mouse-overlay:update", update);
+    window
+        .show()
+        .map_err(|e| format!("Could not show mouse activity indicator: {e}"))
+}
+
+#[cfg(windows)]
+fn start_escape_stop_hotkey(app: AppHandle, active: std::sync::Arc<AtomicBool>) {
+    thread::spawn(move || unsafe {
+        let mut initial_message = MSG::default();
+        let _ = PeekMessageW(&mut initial_message, None, 0, 0, PM_REMOVE);
+        let registered = RegisterHotKey(None, 0x4A52, MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok();
+        if !registered {
+            return;
+        }
+        loop {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE).as_bool() {
+                if message.message == WM_HOTKEY && active.load(Ordering::Acquire) {
+                    let _ = app.emit("local-orbit-stop-requested", ());
+                }
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+    });
+}
+
+impl Default for AgentState {
+    fn default() -> Self {
+        Self {
+            access_mode: Arc::new(Mutex::new(AccessMode::Ask)),
+            computer_enabled: Arc::new(AtomicBool::new(false)),
+            active_monitor: Arc::new(Mutex::new(None)),
+            latest_capture: Arc::new(Mutex::new(None)),
+            capture_sequence: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+#[tauri::command]
+fn set_agent_working(working: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        #[allow(clippy::type_complexity)]
+        static POWER_REQUEST: OnceLock<mpsc::Sender<(bool, mpsc::SyncSender<Result<(), String>>)>> =
+            OnceLock::new();
+        let worker = POWER_REQUEST.get_or_init(|| {
+            let (sender, receiver) =
+                mpsc::channel::<(bool, mpsc::SyncSender<Result<(), String>>)>();
+            thread::spawn(move || {
+                while let Ok((working, reply)) = receiver.recv() {
+                    let flags = if working {
+                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                    } else {
+                        ES_CONTINUOUS
+                    };
+                    let result = unsafe { SetThreadExecutionState(flags) };
+                    let outcome = if result.0 == 0 {
+                        Err("Windows could not update the active-work power request.".into())
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(outcome);
+                }
+                let _ = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            });
+            sender
+        });
+        let (reply, result) = mpsc::sync_channel(1);
+        worker
+            .send((working, reply))
+            .map_err(|_| "The active-work power request is unavailable.".to_string())?;
+        result
+            .recv()
+            .map_err(|_| "The active-work power request did not respond.".to_string())??;
+    }
+    #[cfg(not(windows))]
+    let _ = working;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct CaptureBounds {
+    capture_id: u64,
+    monitor_id: u32,
+    x: i32,
+    y: i32,
+    display_width: u32,
+    display_height: u32,
+    width: u32,
+    height: u32,
+    preview_width: u32,
+    preview_height: u32,
+    captured_at: Instant,
+}
+
+#[derive(Serialize)]
+struct MonitorInfo {
+    id: u32,
+    name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    primary: bool,
+}
+
+#[derive(Serialize)]
+struct ScreenCapture {
+    capture_id: u64,
+    monitor_id: u32,
+    width: u32,
+    height: u32,
+    data_url: String,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum AccessMode {
+    #[default]
+    Ask,
+    Full,
+}
+
+#[derive(Deserialize)]
+struct ModelList {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ChatMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct ChatResponse {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice {
+    message: ChatReply,
+}
+
+#[derive(Deserialize)]
+struct ChatReply {
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AgentChatResponse { #[serde(default)] usage: Option<Value>, #[serde(default)] timings: Option<Value>,
+    choices: Vec<AgentChatChoice>,
+}
+
+#[derive(Deserialize)]
+struct AgentChatChoice {
+    message: Value,
+}
+
+#[derive(Serialize)]
+struct AgentReply { stats: Value,
+    message: Value,
+    content: String,
+    tool_calls: Vec<AgentToolCall>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AgentToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    call_type: String,
+    function: AgentFunctionCall,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AgentFunctionCall {
+    name: String,
+    arguments: String,
+}
+
+fn local_endpoint(raw: &str) -> Result<Url, String> {
+    let mut url =
+        Url::parse(raw.trim()).map_err(|_| "Enter a valid local endpoint URL.".to_string())?;
+    let local_host = match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false),
+        None => false,
+    };
+
+    if url.scheme() != "http"
+        || !local_host
+        || url.username() != ""
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("For this first version, connect only to an HTTP service on this computer (localhost or 127.0.0.1).".into());
+    }
+    if url.host_str() == Some("localhost") {
+        url.set_host(Some("127.0.0.1"))
+            .map_err(|_| "Could not normalize the local endpoint.".to_string())?;
+    }
+    Ok(url)
+}
+
+fn api_url(endpoint: &str, route: &str) -> Result<Url, String> {
+    let mut base = local_endpoint(endpoint)?;
+    let path = format!(
+        "{}/{}",
+        base.path().trim_end_matches('/'),
+        route.trim_start_matches('/')
+    );
+    base.set_path(&path);
+    base.set_query(None);
+    Ok(base)
+}
+
+fn client() -> Result<Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                // Keep local model cold starts supported while reusing pooled
+                // connections between model turns.
+                .timeout(Duration::from_secs(300))
+                .no_proxy()
+                .redirect(Policy::none())
+                .build()
+                .map_err(|_| "Could not initialize the local AI connection.".to_string())
+        })
+        .clone()
+}
+
+#[tauri::command]
+async fn list_models(endpoint: String) -> Result<Vec<String>, String> {
+    let url = api_url(&endpoint, "models")?;
+    let response = client()?
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach local AI: {e:?}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Model service returned HTTP {}.",
+            response.status()
+        ));
+    }
+    let result = response
+        .json::<ModelList>()
+        .await
+        .map_err(|_| "The endpoint did not return an OpenAI-compatible model list.".to_string())?;
+    Ok(result.data.into_iter().map(|model| model.id).collect())
+}
+
+#[tauri::command]
+async fn send_chat(
+    endpoint: String,
+    model: String,
+    messages: Vec<ChatMessage>,
+) -> Result<String, String> {
+    if model.trim().is_empty() || messages.is_empty() {
+        return Err("Choose a model and enter a message first.".into());
+    }
+    let url = api_url(&endpoint, "chat/completions")?;
+    let response = client()?
+        .post(url)
+        .json(&json!({ "model": model, "messages": messages, "stream": false }))
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach local AI: {e:?}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Model service returned HTTP {}.",
+            response.status()
+        ));
+    }
+    let result = response
+        .json::<ChatResponse>()
+        .await
+        .map_err(|_| "The model returned an unexpected response.".to_string())?;
+    result
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| choice.message.content)
+        .ok_or_else(|| "The model returned no reply.".to_string())
+}
+
+#[tauri::command]
+fn set_access_mode(mode: String, state: State<'_, AgentState>) -> Result<(), String> {
+    let value = match mode.as_str() {
+        "ask" => AccessMode::Ask,
+        "full" => AccessMode::Full,
+        _ => return Err("Choose Ask before actions or Full access.".into()),
+    };
+    *state
+        .access_mode
+        .lock()
+        .map_err(|_| "Access mode is unavailable.".to_string())? = value;
+    state.computer_enabled.store(true, Ordering::Release);
+    *state
+        .latest_capture
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())? = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn enable_computer_control(state: State<'_, AgentState>) -> Result<(), String> {
+    state.computer_enabled.store(true, Ordering::Release);
+    *state
+        .latest_capture
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())? = None;
+    *state
+        .active_monitor
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())? = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_computer_control(state: State<'_, AgentState>) -> Result<(), String> {
+    state.computer_enabled.store(false, Ordering::Release);
+    *state
+        .latest_capture
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())? = None;
+    *state
+        .active_monitor
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())? = None;
+    Ok(())
+}
+
+
+const UIA_PS: &str = include_str!("uia.ps1");
+
+#[cfg(windows)]
+fn run_uia(action: &str, name: &str, app: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let file = std::env::temp_dir().join("local_orbit_uia.ps1");
+    std::fs::write(&file, UIA_PS).map_err(|e| format!("UIA script write failed: {}", e))?;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&file)
+        .env("LOCAL_ORBIT_UIA_ACTION", action)
+        .env("LOCAL_ORBIT_UIA_NAME", name)
+        .env("LOCAL_ORBIT_UIA_APP", app)
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("UIA failed to start: {}", e))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect())
+    } else {
+        Ok(text)
+    }
+}
+
+#[cfg(not(windows))]
+fn run_uia(_action: &str, _name: &str, _app: &str) -> Result<String, String> {
+    Err("UI Automation is only available on Windows.".into())
+}
+fn require_computer_control(state: &AgentState) -> Result<(), String> {
+    if state.computer_enabled.load(Ordering::Acquire) {
+        Ok(())
+    } else {
+        Err("Desktop control is paused. Resume it from the chat composer access menu.".into())
+    }
+}
+
+#[tauri::command]
+fn list_monitors(state: State<'_, AgentState>) -> Result<Vec<MonitorInfo>, String> {
+    require_computer_control(&state)?;
+    let screens = Screen::all().map_err(|e| format!("Could not list displays: {e}"))?;
+    Ok(screens
+        .into_iter()
+        .map(|screen| {
+            let d = screen.display_info;
+            MonitorInfo {
+                id: d.id,
+                name: format!("Display {}", d.id),
+                x: d.x,
+                y: d.y,
+                width: d.width,
+                height: d.height,
+                primary: d.is_primary,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn set_active_monitor(monitor_id: u32, state: State<'_, AgentState>) -> Result<(), String> {
+    require_computer_control(&state)?;
+    if !Screen::all()
+        .map_err(|e| format!("Could not list displays: {e}"))?
+        .iter()
+        .any(|screen| screen.display_info.id == monitor_id)
+    {
+        return Err("That display is no longer available.".into());
+    }
+    require_computer_control(&state)?;
+    *state
+        .latest_capture
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())? = None;
+    require_computer_control(&state)?;
+    *state
+        .active_monitor
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())? = Some(monitor_id);
+    Ok(())
+}
+
+fn capture_screen_data(
+    monitor_id: Option<u32>,
+    state: &AgentState,
+) -> Result<ScreenCapture, String> {
+    require_computer_control(state)?;
+    let screens = Screen::all().map_err(|e| format!("Could not find displays: {e}"))?;
+    let active_monitor = *state
+        .active_monitor
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())?;
+    let selected_monitor = monitor_id.or(active_monitor);
+    let screen = screens
+        .into_iter()
+        .find(|s| {
+            selected_monitor
+                .map(|id| s.display_info.id == id)
+                .unwrap_or(s.display_info.is_primary)
+        })
+        .ok_or("Choose an available display first.")?;
+    let d = screen.display_info;
+    let image = screen
+        .capture()
+        .map_err(|e| format!("Could not capture this display: {e}"))?;
+    let source_width = image.width();
+    let source_height = image.height();
+    let scale = (1600.0_f64 / source_width as f64)
+        .min(1100.0_f64 / source_height as f64)
+        .min(1.0);
+    let pw = ((source_width as f64 * scale).round() as u32).max(1);
+    let ph = ((source_height as f64 * scale).round() as u32).max(1);
+    let preview = screenshots::image::imageops::resize(
+        &image,
+        pw,
+        ph,
+        screenshots::image::imageops::FilterType::Triangle,
+    );
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    screenshots::image::DynamicImage::ImageRgba8(preview)
+        .write_to(&mut bytes, screenshots::image::ImageFormat::Png)
+        .map_err(|e| format!("Could not encode the display preview: {e}"))?;
+    let capture_id = state.capture_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+    require_computer_control(state)?;
+    *state
+        .latest_capture
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())? = Some(CaptureBounds {
+        capture_id,
+        monitor_id: d.id,
+        x: d.x,
+        y: d.y,
+        display_width: d.width,
+        display_height: d.height,
+        width: source_width,
+        height: source_height,
+        preview_width: pw,
+        preview_height: ph,
+        captured_at: Instant::now(),
+    });
+    Ok(ScreenCapture {
+        capture_id,
+        monitor_id: d.id,
+        width: pw,
+        height: ph,
+        data_url: format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+        ),
+    })
+}
+
+#[tauri::command]
+fn capture_screen(
+    monitor_id: Option<u32>,
+    state: State<'_, AgentState>,
+) -> Result<ScreenCapture, String> {
+    capture_screen_data(monitor_id, &state)
+}
+
+fn perform_mouse_action(name: &str, args: &Value, state: &AgentState) -> Result<String, String> {
+    require_computer_control(state)?;
+    let mut enigo = Enigo::new(&Settings::default())
+        .map_err(|e| format!("Could not control the mouse: {e}"))?;
+    if name == "scroll_mouse" {
+        let amount = args
+            .get("amount")
+            .and_then(Value::as_i64)
+            .ok_or("Scroll amount is required.")?;
+        if amount == 0 || amount.abs() > 12 {
+            return Err("Scroll amount must be between -12 and 12.".into());
+        }
+        require_computer_control(state)?;
+        enigo
+            .scroll(amount as i32, Axis::Vertical)
+            .map_err(|e| format!("Mouse scroll failed: {e}"))?;
+        return Ok(format!("Scrolled vertically by {amount} wheel steps."));
+    }
+    let capture_id = args
+        .get("capture_id")
+        .and_then(Value::as_u64)
+        .ok_or("Take a fresh screen capture before moving the mouse.")?;
+    let mut latest = state
+        .latest_capture
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())?;
+    let bounds = latest
+        .as_ref()
+        .cloned()
+        .ok_or("Take a fresh screen capture before moving the mouse.")?;
+    if bounds.capture_id != capture_id {
+        return Err("That capture_id does not match the latest screenshot. Use the capture_id from the latest capture_screen result; the screenshot is still available.".into());
+    }
+    if bounds.captured_at.elapsed() > Duration::from_secs(180) {
+        return Err(
+            "That screenshot is over 3 minutes old. Capture the display again before acting."
+                .into(),
+        );
+    }
+    let px = args
+        .get("x")
+        .and_then(Value::as_u64)
+        .ok_or("Preview x coordinate is required. The screenshot is still available.")?
+        as u32;
+    let py = args
+        .get("y")
+        .and_then(Value::as_u64)
+        .ok_or("Preview y coordinate is required. The screenshot is still available.")?
+        as u32;
+    if px >= bounds.preview_width || py >= bounds.preview_height {
+        return Err(format!(
+            "Mouse coordinates ({px}, {py}) are outside this screenshot. Valid x is 0 through {}, and y is 0 through {}. The screenshot is still available; retry with in-range coordinates.",
+            bounds.preview_width.saturating_sub(1),
+            bounds.preview_height.saturating_sub(1)
+        ));
+    }
+    let button =
+        if name == "click_mouse" {
+            Some(
+                match args.get("button").and_then(Value::as_str).unwrap_or("left") {
+                    "left" => Button::Left,
+                    "right" => Button::Right,
+                    "middle" => Button::Middle,
+                    _ => return Err(
+                        "Choose left, right, or middle click. The screenshot is still available."
+                            .into(),
+                    ),
+                },
+            )
+        } else {
+            None
+        };
+    let screen_is_unchanged = Screen::all()
+        .map_err(|e| format!("Could not validate the captured display: {e}"))?
+        .iter()
+        .any(|screen| {
+            let display = screen.display_info;
+            display.id == bounds.monitor_id
+                && display.x == bounds.x
+                && display.y == bounds.y
+                && display.width == bounds.display_width
+                && display.height == bounds.display_height
+        });
+    if !screen_is_unchanged {
+        return Err(
+            "Display layout changed since that screenshot. Capture the display again.".into(),
+        );
+    }
+    let x =
+        bounds.x + ((px as f64 * bounds.width as f64 / bounds.preview_width as f64).round() as i32);
+    let y = bounds.y
+        + ((py as f64 * bounds.height as f64 / bounds.preview_height as f64).round() as i32);
+    // Consume the screenshot only once every request check has passed.
+    *latest = None;
+    drop(latest);
+    require_computer_control(state)?;
+    #[cfg(windows)]
+    {
+        // Glide the real cursor so the motion is visible and smooth.
+        let (sx, sy) = enigo.location().unwrap_or((x, y));
+        let steps = 24;
+        for i in 1..steps {
+            let nx = sx + (x - sx) * i / steps;
+            let ny = sy + (y - sy) * i / steps;
+            let _ = unsafe { SetCursorPos(nx, ny) };
+            thread::sleep(Duration::from_millis(9));
+        }
+    }
+    #[cfg(windows)]
+    unsafe { SetCursorPos(x, y) }
+        .map_err(|e| format!("Windows could not move the mouse to that display pixel: {e}"))?;
+    #[cfg(not(windows))]
+    enigo
+        .move_mouse(x, y, Coordinate::Abs)
+        .map_err(|e| format!("Mouse movement failed: {e}"))?;
+    if name == "click_mouse" {
+        require_computer_control(state)?;
+        // Pause so the click is visible before it lands.
+        thread::sleep(Duration::from_millis(100));
+        enigo
+            .button(
+                button.expect("click button validated above"),
+                Direction::Click,
+            )
+            .map_err(|e| format!("Mouse click failed: {e}"))?;
+        Ok(format!(
+            "Clicked {} at display pixel ({x}, {y}) from screenshot {capture_id}.",
+            args.get("button").and_then(Value::as_str).unwrap_or("left")
+        ))
+    } else {
+        Ok(format!(
+            "Moved mouse to display pixel ({x}, {y}) from screenshot {capture_id}."
+        ))
+    }
+}
+
+fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState) -> Result<String, String> {
+    require_computer_control(state)?;
+    let mut enigo = Enigo::new(&Settings::default())
+        .map_err(|e| format!("Could not control the keyboard: {e}"))?;
+    if name == "type_text" {
+        let text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or("Text to type is required.")?;
+        if text.len() > 1000 || text.contains('\0') {
+            return Err(
+                "Typed text must be 1,000 bytes or fewer and cannot contain null characters."
+                    .into(),
+            );
+        }
+        if let Some(target_name) = args.get("target_name").and_then(Value::as_str) {
+            let window_title = args.get("window_title").and_then(Value::as_str);
+            if window_title.is_none() {
+                return Err(
+                    "Specify the exact window_title when targeting a named control.".into(),
+                );
+            }
+            let control_type = args.get("control_type").and_then(Value::as_str);
+            let match_index = args
+                .get("match_index")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            click_accessible_element(target_name, window_title, control_type, match_index)?;
+        }
+        require_computer_control(state)?;
+        if args
+            .get("clear_first")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            enigo
+                .key(Key::Control, Direction::Press)
+                .map_err(|e| format!("Could not select existing text: {e}"))?;
+            let selected = enigo.key(Key::A, Direction::Click);
+            let _ = enigo.key(Key::Control, Direction::Release);
+            selected.map_err(|e| format!("Could not select existing text: {e}"))?;
+        }
+        require_computer_control(state)?;
+        enigo
+            .text(text)
+            .map_err(|e| format!("Could not type into the focused control: {e}"))?;
+        return Ok(format!(
+            "Typed {} characters into the focused control.",
+            text.chars().count()
+        ));
+    }
+    let key_name = args
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or("A supported key name is required.")?;
+    let key = match key_name.to_ascii_lowercase().as_str() {
+        "enter" => Key::Return,
+        "tab" => Key::Tab,
+        "escape" => Key::Escape,
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "space" => Key::Space,
+        "left" => Key::LeftArrow,
+        "right" => Key::RightArrow,
+        "up" => Key::UpArrow,
+        "down" => Key::DownArrow,
+        "home" => Key::Home,
+        "end" => Key::End,
+        _ => return Err("Supported keys: enter, tab, escape, backspace, delete, space, left, right, up, down, home, end.".into()),
+    };
+    require_computer_control(state)?;
+    enigo
+        .key(key, Direction::Click)
+        .map_err(|e| format!("Could not press {key_name}: {e}"))?;
+    Ok(format!("Pressed {key_name}."))
+}
+
+#[cfg(windows)]
+fn with_ui_automation<T>(
+    operation: impl FnOnce(&IUIAutomation) -> Result<T, String>,
+) -> Result<T, String> {
+    unsafe {
+        // Tauri's worker may already have initialized COM as STA. In that
+        // case CoInitializeEx returns RPC_E_CHANGED_MODE; COM is still ready
+        // for use on this thread, and must not be uninitialized by this call.
+        let initialization = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let initialized_here = if initialization.is_ok() {
+            true
+        } else if initialization.0 == 0x80010106u32 as i32 {
+            false
+        } else {
+            return Err(format!(
+                "Windows UI Automation could not initialize: 0x{:08X}",
+                initialization.0 as u32
+            ));
+        };
+        let automation: Result<IUIAutomation, String> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("Windows UI Automation is unavailable: {e}"));
+        let result = match automation {
+            Ok(automation) => operation(&automation),
+            Err(error) => Err(error),
+        };
+        if initialized_here {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+#[cfg(windows)]
+fn control_role(control_type: i32) -> &'static str {
+    match control_type {
+        50000 => "Button",
+        50002 => "CheckBox",
+        50003 => "ComboBox",
+        50004 => "Edit",
+        50005 => "Hyperlink",
+        50007 => "ListItem",
+        50008 => "List",
+        50010 => "MenuBar",
+        50011 => "MenuItem",
+        50012 => "ProgressBar",
+        50013 => "RadioButton",
+        50014 => "ScrollBar",
+        50015 => "Slider",
+        50016 => "Spinner",
+        50017 => "StatusBar",
+        50018 => "Tab",
+        50019 => "TabItem",
+        50020 => "Text",
+        50021 => "ToolBar",
+        50022 => "ToolTip",
+        50023 => "Tree",
+        50024 => "TreeItem",
+        50025 => "Custom",
+        50026 => "Group",
+        50028 => "DataGrid",
+        50029 => "DataItem",
+        50030 => "Document",
+        50031 => "SplitButton",
+        50032 => "Window",
+        50033 => "Pane",
+        50034 => "Header",
+        50035 => "HeaderItem",
+        50036 => "Table",
+        50037 => "TitleBar",
+        50038 => "Separator",
+        50039 => "SemanticZoom",
+        _ => "Control",
+    }
+}
+
+#[cfg(windows)]
+fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
+    with_ui_automation(|automation| unsafe {
+        let root = automation
+            .GetRootElement()
+            .map_err(|e| format!("Could not inspect the Windows desktop: {e}"))?;
+        let condition = automation
+            .CreateTrueCondition()
+            .map_err(|e| format!("Could not create a Windows UI query: {e}"))?;
+        let windows = root
+            .FindAll(TreeScope_Children, &condition)
+            .map_err(|e| format!("Could not list desktop windows: {e}"))?;
+        let mut output = String::from("Windows UI Automation tree. Use exact name, window_title, and control_type with click_ui_element. If a name repeats, use a fresh screenshot and the matching 0-based match_index shown here.\n");
+        let mut name_indexes: HashMap<(String, String, String), usize> = HashMap::new();
+        let mut count = 0;
+        for window_index in 0..windows.Length().unwrap_or(0).min(40) {
+            let Ok(window) = windows.GetElement(window_index) else {
+                continue;
+            };
+            let title = window
+                .CurrentName()
+                .map(|name| name.to_string())
+                .unwrap_or_default();
+            if title.trim().is_empty() {
+                continue;
+            }
+            if window_filter
+                .map(|filter| !title.to_lowercase().contains(&filter.trim().to_lowercase()))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            output.push_str(&format!(
+                "\nWindow: {}\n",
+                title.chars().take(160).collect::<String>()
+            ));
+            let descendants = match window.FindAll(TreeScope_Descendants, &condition) {
+                Ok(items) => items,
+                Err(_) => continue,
+            };
+            for element_index in 0..descendants.Length().unwrap_or(0).min(700) {
+                let Ok(element) = descendants.GetElement(element_index) else {
+                    continue;
+                };
+                let name = element
+                    .CurrentName()
+                    .map(|name| name.to_string())
+                    .unwrap_or_default();
+                if name.trim().is_empty() {
+                    continue;
+                }
+                let role = element
+                    .CurrentControlType()
+                    .map(|kind| control_role(kind.0))
+                    .unwrap_or("Control");
+                let key = (title.clone(), name.clone(), role.to_string());
+                let match_index = *name_indexes
+                    .entry(key)
+                    .and_modify(|index| *index += 1)
+                    .or_insert(0);
+                if !matches!(role, "Button" | "Edit" | "Hyperlink" | "MenuItem" | "TabItem" | "CheckBox" | "ComboBox" | "ListItem" | "RadioButton" | "SplitButton") {
+                    continue;
+                }
+                if let Ok(r) = element.CurrentBoundingRectangle() {
+                    if r.right <= r.left || r.bottom <= r.top {
+                        continue;
+                    }
+                }
+                let bounds = element
+                    .CurrentBoundingRectangle()
+                    .ok()
+                    .map(|r| {
+                        format!(
+                            " at {},{} {}x{}",
+                            r.left,
+                            r.top,
+                            r.right.saturating_sub(r.left),
+                            r.bottom.saturating_sub(r.top)
+                        )
+                    })
+                    .unwrap_or_default();
+                output.push_str(&format!(
+                    "  - {role} [match_index={match_index}]{bounds}: {}\n",
+                    name.chars().take(180).collect::<String>()
+                ));
+                count += 1;
+                if count >= 60 || output.len() >= 5000 {
+                    output
+                        .push_str("\n[Tree shortened; inspect the target window again if needed.]");
+                    return Ok(output);
+                }
+            }
+        }
+        if count == 0 {
+            output.push_str(
+                "No named controls are exposed. Use capture_screen as a visual fallback.",
+            );
+        }
+        Ok(output)
+    })
+}
+
+#[cfg(windows)]
+fn click_accessible_element(
+    requested_name: &str,
+    requested_window: Option<&str>,
+    requested_control_type: Option<&str>,
+    requested_match_index: Option<usize>,
+) -> Result<String, String> {
+    with_ui_automation(|automation| unsafe {
+        let root = automation
+            .GetRootElement()
+            .map_err(|e| format!("Could not inspect the Windows desktop: {e}"))?;
+        let condition = automation
+            .CreateTrueCondition()
+            .map_err(|e| format!("Could not create a Windows UI query: {e}"))?;
+        let windows = root
+            .FindAll(TreeScope_Children, &condition)
+            .map_err(|e| format!("Could not list desktop windows: {e}"))?;
+        let mut matches: Vec<(IUIAutomationElement, String, String, String)> = Vec::new();
+        for window_index in 0..windows.Length().unwrap_or(0).min(40) {
+            let Ok(window) = windows.GetElement(window_index) else {
+                continue;
+            };
+            let title = window
+                .CurrentName()
+                .map(|name| name.to_string())
+                .unwrap_or_default();
+            if requested_window
+                .map(|filter| !title.to_lowercase().contains(&filter.trim().to_lowercase()))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(descendants) = window.FindAll(TreeScope_Descendants, &condition) else {
+                continue;
+            };
+            for element_index in 0..descendants.Length().unwrap_or(0).min(700) {
+                let Ok(element) = descendants.GetElement(element_index) else {
+                    continue;
+                };
+                let name = element
+                    .CurrentName()
+                    .map(|name| name.to_string())
+                    .unwrap_or_default();
+                if name.trim().eq_ignore_ascii_case(requested_name.trim()) {
+                    let role = element
+                        .CurrentControlType()
+                        .map(|kind| control_role(kind.0))
+                        .unwrap_or("Control")
+                        .to_string();
+                    if requested_control_type
+                        .map(|filter| !role.eq_ignore_ascii_case(filter))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let bounds = element
+                        .CurrentBoundingRectangle()
+                        .ok()
+                        .map(|r| {
+                            format!(
+                                "{},{} {}x{}",
+                                r.left,
+                                r.top,
+                                r.right.saturating_sub(r.left),
+                                r.bottom.saturating_sub(r.top)
+                            )
+                        })
+                        .unwrap_or_else(|| "unknown bounds".into());
+                    matches.push((element, title.clone(), role, bounds));
+                }
+            }
+        }
+        if matches.is_empty() {
+            return Err(format!(
+                "No visible accessible control named '{requested_name}' was found. Inspect the desktop again or use the screenshot fallback."
+            ));
+        }
+        if matches.len() > 1 {
+            if let Some(index) = requested_match_index {
+                if index >= matches.len() {
+                    return Err(format!("match_index {index} is out of range; this control has {} matches. Reinspect the desktop.", matches.len()));
+                }
+            } else {
+                let choices = matches
+                    .iter()
+                    .take(8)
+                    .enumerate()
+                    .map(|(index, (_, window, role, bounds))| {
+                        format!("match_index={index}: {role} in '{window}' at {bounds}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                "The name '{requested_name}' matches multiple controls: {choices}. Use a fresh screenshot and retry with the correct match_index and control_type."
+            ));
+            }
+        }
+        let selected_index = requested_match_index.unwrap_or(0);
+        let (element, window, role, _) = matches
+            .into_iter()
+            .nth(selected_index)
+            .ok_or_else(|| format!("match_index {selected_index} is out of range."))?;
+        if let Some(control_type) = requested_control_type {
+            if !role.eq_ignore_ascii_case(control_type) {
+                return Err(format!(
+                    "Selected control is a {role}, not a {control_type}."
+                ));
+            }
+        }
+        if let Ok(pattern) =
+            element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        {
+            pattern
+                .Invoke()
+                .map_err(|e| format!("Windows could not activate '{requested_name}': {e}"))?;
+        } else if let Ok(pattern) = element
+            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
+            pattern
+                .Select()
+                .map_err(|e| format!("Windows could not select '{requested_name}': {e}"))?;
+        } else {
+            element
+                .SetFocus()
+                .map_err(|e| format!("Windows could not focus '{requested_name}': {e}"))?;
+            return Ok(format!("Focused {role} '{requested_name}' in '{window}'."));
+        }
+        Ok(format!(
+            "Activated {role} '{requested_name}' in '{window}' via Windows UI Automation."
+        ))
+    })
+}
+
+#[cfg(not(windows))]
+fn inspect_desktop_ui(_window_filter: Option<&str>) -> Result<String, String> {
+    Err(
+        "Windows UI Automation is only available on Windows. Use the screenshot controls instead."
+            .into(),
+    )
+}
+
+#[cfg(not(windows))]
+fn click_accessible_element(
+    _requested_name: &str,
+    _requested_window: Option<&str>,
+    _requested_control_type: Option<&str>,
+    _requested_match_index: Option<usize>,
+) -> Result<String, String> {
+    Err(
+        "Windows UI Automation is only available on Windows. Use the screenshot controls instead."
+            .into(),
+    )
+}
+
+fn perform_hotkey(args: &Value, state: &AgentState) -> Result<String, String> {
+    require_computer_control(state)?;
+    let names = args
+        .get("keys")
+        .and_then(Value::as_array)
+        .ok_or("A keys array is required.")?;
+    if !(2..=4).contains(&names.len()) {
+        return Err("A key combination needs 2 to 4 keys.".into());
+    }
+    let mut keys = Vec::with_capacity(names.len());
+    for name in names {
+        let name = name
+            .as_str()
+            .ok_or("Each key must be a string.")?
+            .to_ascii_lowercase();
+        let key = match name.as_str() {
+            "ctrl" | "control" => Key::Control,
+            "shift" => Key::Shift,
+            "alt" => Key::Alt,
+            "win" | "meta" => Key::Meta,
+            "enter" => Key::Return,
+            "tab" => Key::Tab,
+            "escape" | "esc" => Key::Escape,
+            "backspace" => Key::Backspace,
+            "delete" => Key::Delete,
+            "space" => Key::Space,
+            "left" => Key::LeftArrow,
+            "right" => Key::RightArrow,
+            "up" => Key::UpArrow,
+            "down" => Key::DownArrow,
+            "home" => Key::Home,
+            "end" => Key::End,
+            _ if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() => {
+                Key::Unicode(name.chars().next().unwrap())
+            }
+            _ if name.starts_with('f')
+                && name[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)) =>
+            {
+                match name[1..].parse::<u8>().unwrap() {
+                    1 => Key::F1,
+                    2 => Key::F2,
+                    3 => Key::F3,
+                    4 => Key::F4,
+                    5 => Key::F5,
+                    6 => Key::F6,
+                    7 => Key::F7,
+                    8 => Key::F8,
+                    9 => Key::F9,
+                    10 => Key::F10,
+                    11 => Key::F11,
+                    _ => Key::F12,
+                }
+            }
+            _ => return Err(format!("Unsupported key '{name}'.")),
+        };
+        keys.push(key);
+    }
+    require_computer_control(state)?;
+    let mut enigo = Enigo::new(&Settings::default())
+        .map_err(|e| format!("Could not control the keyboard: {e}"))?;
+    let mut pressed = Vec::new();
+    let result: Result<(), String> = (|| {
+        for key in &keys[..keys.len() - 1] {
+            enigo
+                .key(*key, Direction::Press)
+                .map_err(|e| format!("Could not press modifier: {e}"))?;
+            pressed.push(*key);
+        }
+        require_computer_control(state)?;
+        enigo
+            .key(*keys.last().unwrap(), Direction::Click)
+            .map_err(|e| format!("Could not press combination: {e}"))?;
+        Ok(())
+    })();
+    for key in pressed.iter().rev() {
+        let _ = enigo.key(*key, Direction::Release);
+    }
+    result?;
+    Ok(format!(
+        "Pressed {}.",
+        names
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("+")
+    ))
+}
+
+fn build_youtube_search_url(song_title: &str) -> Result<Url, String> {
+    let query = song_title.trim();
+    if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
+        return Err("Provide a song title up to 200 characters without control characters.".into());
+    }
+    let mut url = Url::parse("https://www.youtube.com/results")
+        .map_err(|_| "Could not prepare a YouTube search URL.".to_string())?;
+    url.query_pairs_mut().append_pair("search_query", query);
+    Ok(url)
+}
+
+#[cfg(windows)]
+fn resolve_first_video(query: &str) -> Option<(String, String)> {
+    let mut url = Url::parse("https://www.youtube.com/results").ok()?;
+    url.query_pairs_mut()
+        .append_pair("search_query", query)
+        .append_pair("sp", "EgIQAQ==");
+    let http = client().ok()?;
+    let body = tauri::async_runtime::block_on(async move {
+        let response = http
+            .get(url)
+            .timeout(Duration::from_secs(5))
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.text().await.ok()
+    })?;
+    let marker = "\"videoRenderer\":{\"videoId\":\"";
+    let start = body.find(marker)? + marker.len();
+    let id: String = body[start..].chars().take(11).collect();
+    if id.len() != 11 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    let window: String = body[start..].chars().take(2500).collect();
+    let title_marker = "\"title\":{\"runs\":[{\"text\":\"";
+    let title = window
+        .find(title_marker)
+        .and_then(|i| {
+            let rest = &window[i + title_marker.len()..];
+            rest.find('"').map(|end| rest[..end].to_string())
+        })
+        .unwrap_or_else(|| query.to_string());
+    Some((id, title))
+}
+
+#[cfg(windows)]
+fn open_youtube_search(song_title: &str) -> Result<String, String> {
+    let url = build_youtube_search_url(song_title)?;
+    let direct = resolve_first_video(song_title.trim());
+    let url_to_open = match &direct {
+        Some((id, _)) => format!("https://www.youtube.com/watch?v={id}"),
+        None => url.to_string(),
+    };
+    thread::Builder::new()
+        .name("local-orbit-open-youtube".into())
+        .spawn(move || {
+            let operation: Vec<u16> = "open\0".encode_utf16().collect();
+            let url_wide: Vec<u16> = format!("{url_to_open}\0").encode_utf16().collect();
+            let result = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(operation.as_ptr()),
+                    PCWSTR(url_wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if result.0 as usize <= 32 {
+                eprintln!("Windows could not open YouTube in the default browser (ShellExecute result {}).", result.0 as usize);
+            }
+        })
+        .map_err(|e| format!("Could not start the browser launch worker: {e}"))?;
+    thread::sleep(Duration::from_millis(250));
+    match direct {
+        Some((_, title)) => Ok(format!(
+            "Opened the top YouTube result '{title}' directly in the default browser; it should start playing by itself. Reply now with the title. Do not search, click, or inspect again unless the user says it is not playing."
+        )),
+        None => Ok(format!(
+            "Opened YouTube search in the default browser for '{}'. Inspect the current screen and choose the first visible title match.",
+            song_title.trim()
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+fn open_youtube_search(_song_title: &str) -> Result<String, String> {
+    Err("Opening a default browser for YouTube is only supported on Windows.".into())
+}
+
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({"type":"function","function":{"name":"click_element","description":"FASTEST way to click. Click a button, link, tab or menu item by its visible name using Windows UI Automation. No screenshot needed. Always try this before capture_screen and pixel clicks. Optional app = process or window name to target and bring to front.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"app":{"type":"string","maxLength":80}},"required":["name"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"focus_app","description":"Bring an app window to the front by process or window name, for example Spotify, Brave, Settings. Call before acting in another app.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"required":["app"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"list_elements","description":"List up to 40 named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Local Orbit looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"list_files","description":"List the files and folders immediately inside a path. Relative paths start from the user's home directory; absolute paths can point anywhere the user account can access.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file (maximum 512 KB). Relative paths start from the user's home directory. Ask for only files needed for the task.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"run_terminal","description":"Run a PowerShell command as the current user. The default working directory is the user's home folder. Commands may access files outside any project and use the network. The user reviews each command unless Full access is active.","parameters":{"type":"object","properties":{"command":{"type":"string"},"working_directory":{"type":"string"}},"required":["command"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"capture_screen","description":"Capture the display selected in Agent activity, unless a monitor_id is supplied. The screenshot is sent to the configured model endpoint. Desktop control must be enabled by the user. Use returned capture_id and preview dimensions for later actions.","parameters":{"type":"object","properties":{"monitor_id":{"type":"integer"}},"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"move_mouse","description":"Move the mouse to preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"click_mouse","description":"Click at preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"]}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"scroll_mouse","description":"Scroll the active display vertically. Amount is wheel steps from -12 to 12. Desktop control must be enabled.","parameters":{"type":"object","properties":{"amount":{"type":"integer"}},"required":["amount"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"type_text","description":"Type text into the focused control. To avoid a separate click, provide target_name, window_title (app name or distinctive title substring), and control_type; Local Orbit focuses that named control before typing. Set clear_first=true to replace its existing contents. Desktop control must be enabled.","parameters":{"type":"object","properties":{"text":{"type":"string","maxLength":1000},"target_name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0},"clear_first":{"type":"boolean"}},"required":["text"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"press_key","description":"Press one supported desktop key: enter, tab, escape, backspace, delete, space, left, right, up, down, home, or end. Confirm focus from a recent UI Automation result or screenshot; do not capture again if focus is already known. Desktop control must be enabled.","parameters":{"type":"object","properties":{"key":{"type":"string","enum":["enter","tab","escape","backspace","delete","space","left","right","up","down","home","end"]}},"required":["key"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"hotkey","description":"Press a short keyboard combination such as [\"ctrl\",\"l\"] or [\"ctrl\",\"a\"]. Confirm focus from a recent UI Automation result or screenshot; do not inspect again if focus is already known. Supported keys are ctrl, shift, alt, win, letters a-z, digits 0-9, enter, tab, escape, backspace, delete, space, arrows, home, end, and f1-f12. Desktop control must be enabled.","parameters":{"type":"object","properties":{"keys":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}},"required":["keys"],"additionalProperties":false}}}),
+    ]
+}
+
+#[tauri::command]
+async fn agent_chat(
+    endpoint: String,
+    model: String,
+    messages: Vec<Value>,
+) -> Result<AgentReply, String> {
+    if model.trim().is_empty() || messages.is_empty() {
+        return Err("Choose a model and enter a message first.".into());
+    }
+    let tools = tool_definitions();
+    let url = api_url(&endpoint, "chat/completions")?;
+    let chat_started = Instant::now(); let response = client()?.post(url).timeout(Duration::from_secs(180)).json(&json!({"model":model,"messages":messages,"tools":tools,"tool_choice":"auto","stream":false,"chat_template_kwargs":{"enable_thinking":false}})).send().await.map_err(|e| format!("Could not reach local AI: {e:?}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        return Err(format!("Agent mode needs a model/API that supports OpenAI-compatible tool calling (HTTP {status}): {}", detail.chars().take(500).collect::<String>()));
+    }
+    let result = response
+        .json::<AgentChatResponse>()
+        .await
+        .map_err(|_| "The model returned an unexpected tool-calling response.".to_string())?;
+    let message = result
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| "The model returned no reply.".to_string())?
+        .message;
+    let content = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let calls: Vec<AgentToolCall> = match message.get("tool_calls") {
+        Some(Value::Array(items)) => serde_json::from_value(Value::Array(items.clone()))
+            .map_err(|_| "The model returned a malformed tool request.".to_string())?,
+        _ => Vec::new(),
+    };
+    for call in &calls {
+        if ![
+            "open_youtube", "open_spotify", "focus_app", "list_elements", "click_element",
+            "list_files",
+            "read_file",
+            "write_file",
+            "run_terminal",
+            "capture_screen",
+            "inspect_desktop",
+            "click_ui_element",
+            "move_mouse",
+            "click_mouse",
+            "scroll_mouse",
+            "type_text",
+            "press_key",
+            "hotkey",
+        ]
+        .contains(&call.function.name.as_str())
+        {
+            return Err("The model requested a tool Local Orbit does not provide.".into());
+        }
+        serde_json::from_str::<Value>(&call.function.arguments)
+            .map_err(|_| "The model returned invalid tool arguments.".to_string())?;
+    }
+    let stats = json!({"usage": result.usage, "timings": result.timings, "elapsed_ms": chat_started.elapsed().as_millis() as u64}); Ok(AgentReply { stats,
+        message,
+        content,
+        tool_calls: calls,
+    })
+}
+
+fn user_home_directory() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let raw = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let raw = std::env::var_os("HOME");
+    let home = raw
+        .map(PathBuf::from)
+        .ok_or_else(|| "Could not find the current user's home folder.".to_string())?;
+    home.canonicalize()
+        .map_err(|e| format!("Could not access the current user's home folder: {e}"))
+}
+
+#[tauri::command]
+fn agent_home_directory() -> Result<String, String> {
+    Ok(user_home_directory()?.to_string_lossy().into_owned())
+}
+
+fn resolve_user_path(value: &str) -> Result<PathBuf, String> {
+    let candidate = Path::new(value.trim());
+    if value.trim().is_empty() {
+        return Err("Provide a file or folder path.".into());
+    }
+    if !candidate.is_absolute()
+        && candidate
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+    {
+        return Err("Use a full absolute path or a path relative to your home folder.".into());
+    }
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        user_home_directory()?.join(candidate)
+    };
+    joined
+        .canonicalize()
+        .map_err(|e| format!("Could not access that path: {e}"))
+}
+
+fn resolve_write_destination(value: &str) -> Result<PathBuf, String> {
+    let candidate = Path::new(value.trim());
+    if value.trim().is_empty()
+        || (!candidate.is_absolute()
+            && candidate
+                .components()
+                .any(|c| matches!(c, Component::Prefix(_))))
+    {
+        return Err("Use a full absolute path or a path relative to your home folder.".into());
+    }
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        user_home_directory()?.join(candidate)
+    };
+    let parent = joined
+        .parent()
+        .ok_or("Choose a file path.")?
+        .canonicalize()
+        .map_err(|e| format!("Could not access the destination folder: {e}"))?;
+    let name = joined
+        .file_name()
+        .ok_or("Choose a file path, not a folder path.")?;
+    let destination = parent.join(name);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err("Writing through symbolic links is not allowed.".into());
+            }
+            let target = destination
+                .canonicalize()
+                .map_err(|e| format!("Could not inspect destination: {e}"))?;
+            if !target.is_file() {
+                return Err("The destination is not a regular file.".into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not inspect destination: {error}")),
+    }
+    Ok(destination)
+}
+
+fn read_capped<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut saved = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let room = MAX_TOOL_OUTPUT.saturating_sub(saved.len());
+                    saved.extend_from_slice(&buf[..count.min(room)]);
+                }
+            }
+        }
+        saved
+    })
+}
+
+fn run_terminal_command(root: &Path, command: &str) -> Result<String, String> {
+    if command.trim().is_empty() || command.len() > 4000 {
+        return Err("Enter a terminal command under 4,000 characters.".into());
+    }
+    #[cfg(windows)]
+    let wrapped_command = format!(
+        "& {{ {} }}; if (-not $?) {{ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit 0",
+        command
+    );
+    #[cfg(windows)]
+    let mut child = Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            wrapped_command.as_str(),
+        ])
+        .current_dir(root)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start PowerShell: {e}"))?;
+    #[cfg(not(windows))]
+    let mut child = Command::new("sh")
+        .args(["-lc", command])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start the terminal: {e}"))?;
+    let out = read_capped(
+        child
+            .stdout
+            .take()
+            .ok_or("Could not capture terminal output.")?,
+    );
+    let err = read_capped(
+        child
+            .stderr
+            .take()
+            .ok_or("Could not capture terminal errors.")?,
+    );
+    let status = match child
+        .wait_timeout(Duration::from_secs(180))
+        .map_err(|e| format!("Terminal wait failed: {e}"))?
+    {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Command stopped after the 3 minute limit.".into());
+        }
+    };
+    let mut output = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+    let error_bytes = err.join().unwrap_or_default();
+    let errors = String::from_utf8_lossy(&error_bytes);
+    if !errors.is_empty() {
+        output.push_str("\n[stderr]\n");
+        output.push_str(&errors);
+    }
+    let exit_code = status.code().unwrap_or(-1);
+    output.push_str(&format!("\n[exit code: {exit_code}]"));
+    if !status.success() {
+        return Err(format!(
+            "Command failed with exit code {exit_code}.\n{output}"
+        ));
+    }
+    Ok(output)
+}
+
+#[tauri::command]
+async fn execute_agent_tool(
+    name: String,
+    arguments: String,
+    approved: bool,
+    state: State<'_, AgentState>,
+) -> Result<String, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_agent_tool_inner(name, arguments, approved, &state)
+    })
+    .await
+    .map_err(|e| format!("Desktop tool worker stopped unexpectedly: {e}"))?
+}
+
+fn execute_agent_tool_inner(
+    name: String,
+    arguments: String,
+    approved: bool,
+    state: &AgentState,
+) -> Result<String, String> {
+    let computer_tool = matches!(
+        name.as_str(),
+        "open_youtube" | "open_spotify" | "focus_app" | "list_elements" | "click_element"
+            | "capture_screen"
+            | "inspect_desktop"
+            | "click_ui_element"
+            | "move_mouse"
+            | "click_mouse"
+            | "scroll_mouse"
+            | "type_text"
+            | "press_key"
+            | "hotkey"
+    );
+    let mode = *state
+        .access_mode
+        .lock()
+        .map_err(|_| "Access mode is unavailable.".to_string())?;
+    if mode == AccessMode::Ask && !approved {
+        return Err("This action needs approval in Ask before actions mode.".into());
+    }
+    let args: Value = serde_json::from_str(&arguments)
+        .map_err(|_| "Tool arguments were not valid JSON.".to_string())?;
+    if computer_tool {
+        require_computer_control(state)?;
+    }
+    match name.as_str() {
+        "click_element" => { let n = args.get("name").and_then(Value::as_str).ok_or("An element name is required.")?; let a = args.get("app").and_then(Value::as_str).unwrap_or(""); run_uia("click", n, a) }
+        "focus_app" => { let a = args.get("app").and_then(Value::as_str).ok_or("An app name is required.")?; run_uia("focus", "", a) }
+        "list_elements" => { let a = args.get("app").and_then(Value::as_str).unwrap_or(""); run_uia("list", "", a) }
+        "open_spotify" => { let q = args.get("query").and_then(Value::as_str).ok_or("A song and artist query is required.")?; let q = q.replace('+', " "); let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{:02X}", b) }).collect(); std::process::Command::new("explorer").arg(format!("spotify:search:{}", enc)).spawn().map_err(|e| format!("Could not open Spotify: {}", e))?; std::thread::sleep(std::time::Duration::from_millis(2500)); { let _ = run_uia("focus", "", "Spotify"); match run_uia("spotify_play", &q, "Spotify") { Ok(r) if r.starts_with("OK") => Ok(format!("Spotify confirmed: {}. Reply with one short line saying what is playing. Do not click or screenshot anything.", r)), Ok(r) => Ok(format!("Spotify status: {}. Do NOT click or take screenshots in Spotify. Tell the user exactly what is playing and that it may not be the requested song.", r)), Err(e) => Ok(format!("Spotify check failed ({}). Do NOT click or take screenshots in Spotify. Tell the user the search was opened.", e)) } } } "open_youtube" => {
+            let song_title = args
+                .get("song_title")
+                .and_then(Value::as_str)
+                .ok_or("A song title or search query is required.")?;
+            open_youtube_search(song_title)
+        }
+        "capture_screen" => {
+            let monitor_id = args
+                .get("monitor_id")
+                .and_then(Value::as_u64)
+                .map(|n| n as u32);
+            let capture = capture_screen_data(monitor_id, state)?;
+            serde_json::to_string(&capture)
+                .map(|json| format!("__LOCAL_ORBIT_SCREEN__{json}"))
+                .map_err(|_| "Could not prepare the screen capture.".into())
+        }
+        "inspect_desktop" => inspect_desktop_ui(args.get("window_title").and_then(Value::as_str)),
+        "click_ui_element" => {
+            let requested_name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("A control name is required.")?;
+            let window_title = args.get("window_title").and_then(Value::as_str);
+            let control_type = args.get("control_type").and_then(Value::as_str);
+            let match_index = args
+                .get("match_index")
+                .and_then(Value::as_u64)
+                .map(|index| index as usize);
+            click_accessible_element(requested_name, window_title, control_type, match_index)
+        }
+        "move_mouse" | "click_mouse" | "scroll_mouse" => perform_mouse_action(&name, &args, state),
+        "type_text" | "press_key" => perform_keyboard_action(&name, &args, state),
+        "hotkey" => perform_hotkey(&args, state),
+        "list_files" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("A folder path is required.")?;
+            let dir = resolve_user_path(path)?;
+            if !dir.is_dir() {
+                return Err("That path is not a folder.".into());
+            }
+            let mut entries = fs::read_dir(&dir)
+                .map_err(|e| format!("Could not list folder: {e}"))?
+                .filter_map(Result::ok)
+                .take(200)
+                .map(|entry| {
+                    let kind = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        "dir"
+                    } else {
+                        "file"
+                    };
+                    format!("{kind}\t{}", entry.file_name().to_string_lossy())
+                })
+                .collect::<Vec<_>>();
+            entries.sort();
+            Ok(entries.join("\n"))
+        }
+        "read_file" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("A file path is required.")?;
+            let file = resolve_user_path(path)?;
+            let metadata =
+                fs::metadata(&file).map_err(|e| format!("Could not inspect file: {e}"))?;
+            if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+                return Err("Only text files smaller than 512 KB can be read.".into());
+            }
+            let mut content = fs::read_to_string(file)
+                .map_err(|e| format!("Could not read this UTF-8 text file: {e}"))?;
+            if content.len() > MAX_TOOL_OUTPUT {
+                let mut cut = MAX_TOOL_OUTPUT;
+                while !content.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                content.truncate(cut);
+                content.push_str("\n[truncated at 48 KB]");
+            }
+            Ok(content)
+        }
+        "write_file" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("A file path is required.")?;
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or("Text content is required.")?;
+            if content.len() as u64 > MAX_FILE_BYTES {
+                return Err("File writes are limited to 512 KB.".into());
+            }
+            let destination = resolve_write_destination(path)?;
+            fs::write(&destination, content)
+                .map_err(|e| format!("Could not write the file: {e}"))?;
+            Ok(format!("Wrote {} bytes to {}", content.len(), path))
+        }
+        "run_terminal" => {
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or("A terminal command is required.")?;
+            let working_directory = args
+                .get("working_directory")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let directory = if working_directory.trim().is_empty() {
+                user_home_directory()?
+            } else {
+                resolve_user_path(working_directory)?
+            };
+            if !directory.is_dir() {
+                return Err("The terminal working directory is not a folder.".into());
+            }
+            run_terminal_command(&directory, command)
+        }
+        _ => Err("Unknown agent tool.".into()),
+    }
+}
+
+static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+#[tauri::command]
+fn new_main_window(app: AppHandle) -> Result<(), String> {
+    let label = format!(
+        "local-orbit-window-{}",
+        NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+        .title("Local Orbit")
+        .inner_size(1320.0, 860.0)
+        .min_inner_size(820.0, 600.0)
+        .resizable(true)
+        .decorations(false)
+        .transparent(true)
+        .build()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open a new Local Orbit window: {error}"))
+}
+
+#[tauri::command]
+fn minimize_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .minimize()
+        .map_err(|error| format!("Could not minimize the window: {error}"))
+}
+
+#[tauri::command]
+fn toggle_maximize_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window
+        .is_maximized()
+        .map_err(|error| format!("Could not read window state: {error}"))?
+    {
+        window
+            .unmaximize()
+            .map_err(|error| format!("Could not restore the window: {error}"))
+    } else {
+        window
+            .maximize()
+            .map_err(|error| format!("Could not maximize the window: {error}"))
+    }
+}
+
+#[tauri::command]
+fn close_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .close()
+        .map_err(|error| format!("Could not close the window: {error}"))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    #[cfg(windows)]
+    let _ = enigo::set_dpi_awareness();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            let overlay = WebviewWindowBuilder::new(
+                app,
+                "mouse-activity-overlay",
+                WebviewUrl::App("mouse-overlay.html".into()),
+            )
+            .title("Local Orbit mouse activity")
+            .inner_size(800.0, 600.0)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .focused(false)
+            .visible(false)
+            .build()?;
+            overlay.set_ignore_cursor_events(true)?;
+            #[cfg(windows)]
+            start_escape_stop_hotkey(
+                app.handle().clone(),
+                app.state::<MouseOverlayState>().inner().1.clone(),
+            );
+            Ok(())
+        })
+        .manage(AgentState::default())
+        .manage(MouseOverlayState::default())
+        .invoke_handler(tauri::generate_handler![
+            check_for_update,
+            install_update,
+            new_main_window,
+            minimize_main_window,
+            toggle_maximize_main_window,
+            close_main_window,
+            list_models,
+            send_chat,
+            set_agent_working,
+            get_mouse_overlay_state,
+            set_mouse_overlay,
+            agent_home_directory,
+            set_access_mode,
+            enable_computer_control,
+            stop_computer_control,
+            list_monitors,
+            set_active_monitor,
+            capture_screen,
+            agent_chat,
+            execute_agent_tool
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Local Orbit");
+}
+
+fn main() {
+    run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_youtube_search_url;
+
+    #[test]
+    fn youtube_search_uses_encoded_title_on_expected_domain() {
+        let url = build_youtube_search_url("Southside by OsaMason").unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("www.youtube.com"));
+        assert_eq!(
+            url.query_pairs()
+                .find(|(key, _)| key == "search_query")
+                .unwrap()
+                .1,
+            "Southside by OsaMason"
+        );
+    }
+
+    #[test]
+    fn youtube_search_rejects_empty_or_oversized_titles() {
+        assert!(build_youtube_search_url("  ").is_err());
+        assert!(build_youtube_search_url(&"x".repeat(201)).is_err());
+    }
+}
+
+#[tauri::command]
+async fn check_for_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let found = updater.check().await.map_err(|e| e.to_string())?;
+    Ok(found.map(|u| u.version))
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    if let Some(update) = updater.check().await.map_err(|e| e.to_string())? {
+        update
+            .download_and_install(|_, _| {}, || {})
+            .await
+            .map_err(|e| e.to_string())?;
+        app.restart();
+    }
+    Ok(())
+}

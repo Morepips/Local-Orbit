@@ -1,0 +1,17 @@
+target/
+work/
+node_modules/
+*.bak
+*.msi
+*.exe
+.env
+*.log
+*.gguf
+*.safetensors
+skills/
+memory/
+data/
+settings.json
+
+*bak*
+local-orbit-send/
