@@ -232,3 +232,7 @@ dialog.full-access-dialog{margin:auto}
 
 
 .brand{background:none;box-shadow:none;border:1px solid rgba(255,255,255,.18);overflow:hidden}.brand img{width:100%;height:100%;border-radius:0}
+
+#messages .msg.assistant .who::before{content:'';border:0;border-radius:6px;background:url(./brand-mark.svg) center/cover no-repeat}
+
+.brand,.welcome-mark{background:none!important;border:0!important;box-shadow:none!important}.brand img,.welcome-mark img{width:100%;height:100%}

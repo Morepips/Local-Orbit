@@ -1700,7 +1700,8 @@ fn execute_agent_tool_inner(
     }
     match name.as_str() {
         "click_element" => { let n = args.get("name").and_then(Value::as_str).ok_or("An element name is required.")?; let a = args.get("app").and_then(Value::as_str).unwrap_or(""); run_uia("click", n, a) }
-        "focus_app" => { let a = args.get("app").and_then(Value::as_str).ok_or("An app name is required.")?; run_uia("focus", "", a) }
+        "focus_app" => {
+            if let Some(app_name) = args.get("app").and_then(Value::as_str) { if let Some(id) = monitor_for_app(app_name) { if let Ok(mut m) = state.active_monitor.lock() { *m = Some(id); } } } let a = args.get("app").and_then(Value::as_str).ok_or("An app name is required.")?; run_uia("focus", "", a) }
         "list_elements" => { let a = args.get("app").and_then(Value::as_str).unwrap_or(""); run_uia("list", "", a) }
         "open_spotify" => { let q = args.get("query").and_then(Value::as_str).ok_or("A song and artist query is required.")?; let q = q.replace('+', " "); let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{:02X}", b) }).collect(); std::process::Command::new("explorer").arg(format!("spotify:search:{}", enc)).spawn().map_err(|e| format!("Could not open Spotify: {}", e))?; std::thread::sleep(std::time::Duration::from_millis(2500)); { let _ = run_uia("focus", "", "Spotify"); match run_uia("spotify_play", &q, "Spotify") { Ok(r) if r.starts_with("OK") => Ok(format!("Spotify confirmed: {}. Reply with one short line saying what is playing. Do not click or screenshot anything.", r)), Ok(r) => Ok(format!("Spotify status: {}. Do NOT click or take screenshots in Spotify. Tell the user exactly what is playing and that it may not be the requested song.", r)), Err(e) => Ok(format!("Spotify check failed ({}). Do NOT click or take screenshots in Spotify. Tell the user the search was opened.", e)) } } } "open_youtube" => {
             let song_title = args
@@ -1981,4 +1982,31 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
         app.restart();
     }
     Ok(())
+}
+
+
+#[cfg(windows)]
+fn monitor_for_app(app: &str) -> Option<u32> {
+    use std::os::windows::process::CommandExt;
+    let script = r#"Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; $a=$env:LO_APP; $p=Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName -like ('*'+$a+'*') -or $_.MainWindowTitle -like ('*'+$a+'*')) } | Select-Object -First 1; if($p){ $r=[Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle).Current.BoundingRectangle; ('{0},{1}' -f [int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2)) }"#;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .env("LO_APP", app)
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (x, y) = text.split_once(',')?;
+    let x = x.trim().parse::<i64>().ok()?;
+    let y = y.trim().parse::<i64>().ok()?;
+    Screen::all().ok()?.into_iter().find_map(|s| {
+        let d = s.display_info;
+        let (dx, dy, dw, dh) = (d.x as i64, d.y as i64, d.width as i64, d.height as i64);
+        (x >= dx && x < dx + dw && y >= dy && y < dy + dh).then_some(d.id)
+    })
+}
+
+#[cfg(not(windows))]
+fn monitor_for_app(_app: &str) -> Option<u32> {
+    None
 }
