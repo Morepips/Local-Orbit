@@ -501,6 +501,35 @@ fn stop_computer_control(state: State<'_, AgentState>) -> Result<(), String> {
     Ok(())
 }
 
+
+const UIA_PS: &str = include_str!("uia.ps1");
+
+#[cfg(windows)]
+fn run_uia(action: &str, name: &str, app: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let file = std::env::temp_dir().join("jarvis_uia.ps1");
+    std::fs::write(&file, UIA_PS).map_err(|e| format!("UIA script write failed: {}", e))?;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&file)
+        .env("JARVIS_UIA_ACTION", action)
+        .env("JARVIS_UIA_NAME", name)
+        .env("JARVIS_UIA_APP", app)
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("UIA failed to start: {}", e))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect())
+    } else {
+        Ok(text)
+    }
+}
+
+#[cfg(not(windows))]
+fn run_uia(_action: &str, _name: &str, _app: &str) -> Result<String, String> {
+    Err("UI Automation is only available on Windows.".into())
+}
 fn require_computer_control(state: &AgentState) -> Result<(), String> {
     if state.computer_enabled.load(Ordering::Acquire) {
         Ok(())
@@ -1361,6 +1390,10 @@ fn open_youtube_search(_song_title: &str) -> Result<String, String> {
 
 fn tool_definitions() -> Vec<Value> {
     vec![
+        json!({"type":"function","function":{"name":"click_element","description":"FASTEST way to click. Click a button, link, tab or menu item by its visible name using Windows UI Automation. No screenshot needed. Always try this before capture_screen and pixel clicks. Optional app = process or window name to target and bring to front.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"app":{"type":"string","maxLength":80}},"required":["name"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"focus_app","description":"Bring an app window to the front by process or window name, for example Spotify, Brave, Settings. Call before acting in another app.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"required":["app"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"list_elements","description":"List up to 40 named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Jarvis looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_files","description":"List the files and folders immediately inside a path. Relative paths start from the user's home directory; absolute paths can point anywhere the user account can access.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file (maximum 512 KB). Relative paths start from the user's home directory. Ask for only files needed for the task.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
@@ -1417,7 +1450,7 @@ async fn agent_chat(
     };
     for call in &calls {
         if ![
-            "open_youtube",
+            "open_youtube", "open_spotify", "focus_app", "list_elements", "click_element",
             "list_files",
             "read_file",
             "write_file",
@@ -1641,7 +1674,7 @@ fn execute_agent_tool_inner(
 ) -> Result<String, String> {
     let computer_tool = matches!(
         name.as_str(),
-        "open_youtube"
+        "open_youtube" | "open_spotify" | "focus_app" | "list_elements" | "click_element"
             | "capture_screen"
             | "inspect_desktop"
             | "click_ui_element"
@@ -1665,7 +1698,10 @@ fn execute_agent_tool_inner(
         require_computer_control(&state)?;
     }
     match name.as_str() {
-        "open_youtube" => {
+        "click_element" => { let n = args.get("name").and_then(Value::as_str).ok_or("An element name is required.")?; let a = args.get("app").and_then(Value::as_str).unwrap_or(""); run_uia("click", n, a) }
+        "focus_app" => { let a = args.get("app").and_then(Value::as_str).ok_or("An app name is required.")?; run_uia("focus", "", a) }
+        "list_elements" => { let a = args.get("app").and_then(Value::as_str).unwrap_or(""); run_uia("list", "", a) }
+        "open_spotify" => { let q = args.get("query").and_then(Value::as_str).ok_or("A song and artist query is required.")?; let q = q.replace('+', " "); let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{:02X}", b) }).collect(); std::process::Command::new("explorer").arg(format!("spotify:search:{}", enc)).spawn().map_err(|e| format!("Could not open Spotify: {}", e))?; std::thread::sleep(std::time::Duration::from_millis(2500)); { let _ = run_uia("focus", "", "Spotify"); match run_uia("spotify_play", &q, "Spotify") { Ok(r) if r.starts_with("OK") => Ok(format!("Spotify confirmed: {}. Reply with one short line saying what is playing. Do not click or screenshot anything.", r)), Ok(r) => Ok(format!("Spotify status: {}. Do NOT click or take screenshots in Spotify. Tell the user exactly what is playing and that it may not be the requested song.", r)), Err(e) => Ok(format!("Spotify check failed ({}). Do NOT click or take screenshots in Spotify. Tell the user the search was opened.", e)) } } } "open_youtube" => {
             let song_title = args
                 .get("song_title")
                 .and_then(Value::as_str)
