@@ -83,3 +83,8 @@ git push -u origin main
 
 
 
+
+## Music apps
+
+Jarvis can ask the Spotify desktop app to play a song by controlling its window through Windows UI Automation. It does not download, copy or stream any music, and it does not use Spotify's servers or API. Spotify is a trademark of Spotify AB. This project is not affiliated with, endorsed by or sponsored by Spotify. Please follow Spotify's terms of service, and do not use Jarvis to inflate play counts.
+
