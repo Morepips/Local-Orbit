@@ -201,6 +201,7 @@ impl Default for AgentState {
 fn set_agent_working(working: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
+        #[allow(clippy::type_complexity)]
         static POWER_REQUEST: OnceLock<mpsc::Sender<(bool, mpsc::SyncSender<Result<(), String>>)>> =
             OnceLock::new();
         let worker = POWER_REQUEST.get_or_init(|| {
@@ -1695,7 +1696,7 @@ fn execute_agent_tool_inner(
     let args: Value = serde_json::from_str(&arguments)
         .map_err(|_| "Tool arguments were not valid JSON.".to_string())?;
     if computer_tool {
-        require_computer_control(&state)?;
+        require_computer_control(state)?;
     }
     match name.as_str() {
         "click_element" => { let n = args.get("name").and_then(Value::as_str).ok_or("An element name is required.")?; let a = args.get("app").and_then(Value::as_str).unwrap_or(""); run_uia("click", n, a) }
@@ -1713,7 +1714,7 @@ fn execute_agent_tool_inner(
                 .get("monitor_id")
                 .and_then(Value::as_u64)
                 .map(|n| n as u32);
-            let capture = capture_screen_data(monitor_id, &state)?;
+            let capture = capture_screen_data(monitor_id, state)?;
             serde_json::to_string(&capture)
                 .map(|json| format!("__JARVIS_SCREEN__{json}"))
                 .map_err(|_| "Could not prepare the screen capture.".into())
@@ -1732,9 +1733,9 @@ fn execute_agent_tool_inner(
                 .map(|index| index as usize);
             click_accessible_element(requested_name, window_title, control_type, match_index)
         }
-        "move_mouse" | "click_mouse" | "scroll_mouse" => perform_mouse_action(&name, &args, &state),
-        "type_text" | "press_key" => perform_keyboard_action(&name, &args, &state),
-        "hotkey" => perform_hotkey(&args, &state),
+        "move_mouse" | "click_mouse" | "scroll_mouse" => perform_mouse_action(&name, &args, state),
+        "type_text" | "press_key" => perform_keyboard_action(&name, &args, state),
+        "hotkey" => perform_hotkey(&args, state),
         "list_files" => {
             let path = args
                 .get("path")

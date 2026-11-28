@@ -643,7 +643,7 @@ async function runAgent(placeholder, generation) {
   else messages[0].content = agentInstructions;
   let actionCount = 0;
   let hasToolActivity = false;
-  const failedToolAttempts = new Map();
+  const failedToolAttempts = new Map(); let groundingRetried = false;
   const maxRounds = nonStopOn() ? 200 : (isMusicRequest ? 10 : 18);
   for (let round = 0; round < maxRounds; round += 1) {
     let response;
@@ -664,7 +664,7 @@ async function runAgent(placeholder, generation) {
       throw error;
     }
     if (generation !== conversationGeneration) return;
-    recordTurnStats(response.stats); if (!response.tool_calls?.length) { mouseOverlayToken += 1; invoke('set_mouse_overlay', { active: false, action: '', accent: '' }).catch(() => {});
+    recordTurnStats(response.stats); if (!response.tool_calls?.length) { if (!hasToolActivity && !groundingRetried && /\b(opened|played|playing|deleted|created|started|clicked|wrote|removed|launched|done)\b/i.test(response.content || '')) { groundingRetried = true; messages.push(response.message); messages.push({ role: 'user', content: 'No tool ran this turn, so that claim is unverified. Call the right tool now, or say you have not done it.' }); continue; } mouseOverlayToken += 1; invoke('set_mouse_overlay', { active: false, action: '', accent: '' }).catch(() => {});
       const content = response.content || 'The model returned no final message.';
       messages.push(response.message);
       if (hasToolActivity) {
