@@ -5,7 +5,7 @@ use base64::Engine as _;
 use enigo::Coordinate;
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use reqwest::{redirect::Policy, Client};
-use screenshots::Screen;
+use xcap::Monitor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 #[cfg(windows)]
@@ -225,28 +225,27 @@ fn set_mouse_overlay(
         .active_monitor
         .lock()
         .map_err(|_| "Desktop display selection is unavailable.".to_string())?;
-    if let Some(screen) = Screen::all()
+    if let Some(screen) = Monitor::all()
         .map_err(|e| format!("Could not locate the selected display: {e}"))?
         .into_iter()
         .find(|screen| {
             monitor_id
-                .map(|id| screen.display_info.id == id)
-                .unwrap_or(screen.display_info.is_primary)
+                .map(|id| screen.id().ok() == Some(id))
+                .unwrap_or_else(|| screen.is_primary().unwrap_or(false))
         })
     {
-        let d = screen.display_info;
-        let scale = d.scale_factor.max(0.1) as f64;
+        let x = screen.x().map_err(|e| e.to_string())?;
+        let y = screen.y().map_err(|e| e.to_string())?;
+        let width = screen.width().map_err(|e| e.to_string())?;
+        let height = screen.height().map_err(|e| e.to_string())?;
         use tauri::{PhysicalPosition, PhysicalSize};
         window
-            .set_position(PhysicalPosition::new(
-                (d.x as f64 * scale) as i32,
-                (d.y as f64 * scale) as i32,
-            ))
+            .set_position(PhysicalPosition::new(x, y))
             .map_err(|e| format!("Could not position the control frame: {e}"))?;
         window
             .set_size(PhysicalSize::new(
-                (d.width as f64 * scale) as u32,
-                (d.height as f64 * scale) as u32,
+                width,
+                height,
             ))
             .map_err(|e| format!("Could not size the control frame: {e}"))?;
     }
@@ -717,31 +716,31 @@ fn require_computer_control(state: &AgentState) -> Result<(), String> {
 #[tauri::command]
 fn list_monitors(state: State<'_, AgentState>) -> Result<Vec<MonitorInfo>, String> {
     require_computer_control(&state)?;
-    let screens = Screen::all().map_err(|e| format!("Could not list displays: {e}"))?;
-    Ok(screens
+    let screens = Monitor::all().map_err(|e| format!("Could not list displays: {e}"))?;
+    screens
         .into_iter()
-        .map(|screen| {
-            let d = screen.display_info;
-            MonitorInfo {
-                id: d.id,
-                name: format!("Display {}", d.id),
-                x: d.x,
-                y: d.y,
-                width: d.width,
-                height: d.height,
-                primary: d.is_primary,
-            }
+        .map(|screen| -> Result<MonitorInfo, String> {
+            let id = screen.id().map_err(|e| e.to_string())?;
+            Ok(MonitorInfo {
+                id,
+                name: screen.name().unwrap_or_else(|_| format!("Display {id}")),
+                x: screen.x().map_err(|e| e.to_string())?,
+                y: screen.y().map_err(|e| e.to_string())?,
+                width: screen.width().map_err(|e| e.to_string())?,
+                height: screen.height().map_err(|e| e.to_string())?,
+                primary: screen.is_primary().map_err(|e| e.to_string())?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 #[tauri::command]
 fn set_active_monitor(monitor_id: u32, state: State<'_, AgentState>) -> Result<(), String> {
     require_computer_control(&state)?;
-    if !Screen::all()
+    if !Monitor::all()
         .map_err(|e| format!("Could not list displays: {e}"))?
         .iter()
-        .any(|screen| screen.display_info.id == monitor_id)
+        .any(|screen| screen.id().ok() == Some(monitor_id))
     {
         return Err("That display is no longer available.".into());
     }
@@ -763,7 +762,7 @@ fn capture_screen_data(
     state: &AgentState,
 ) -> Result<ScreenCapture, String> {
     require_computer_control(state)?;
-    let screens = Screen::all().map_err(|e| format!("Could not find displays: {e}"))?;
+    let screens = Monitor::all().map_err(|e| format!("Could not find displays: {e}"))?;
     let active_monitor = *state
         .active_monitor
         .lock()
@@ -773,13 +772,17 @@ fn capture_screen_data(
         .into_iter()
         .find(|s| {
             selected_monitor
-                .map(|id| s.display_info.id == id)
-                .unwrap_or(s.display_info.is_primary)
+                .map(|id| s.id().ok() == Some(id))
+                .unwrap_or_else(|| s.is_primary().unwrap_or(false))
         })
         .ok_or("Choose an available display first.")?;
-    let d = screen.display_info;
+    let d_id = screen.id().map_err(|e| e.to_string())?;
+    let d_x = screen.x().map_err(|e| e.to_string())?;
+    let d_y = screen.y().map_err(|e| e.to_string())?;
+    let d_width = screen.width().map_err(|e| e.to_string())?;
+    let d_height = screen.height().map_err(|e| e.to_string())?;
     let image = screen
-        .capture()
+        .capture_image()
         .map_err(|e| format!("Could not capture this display: {e}"))?;
     let source_width = image.width();
     let source_height = image.height();
@@ -788,15 +791,15 @@ fn capture_screen_data(
         .min(1.0);
     let pw = ((source_width as f64 * scale).round() as u32).max(1);
     let ph = ((source_height as f64 * scale).round() as u32).max(1);
-    let preview = screenshots::image::imageops::resize(
+    let preview = xcap::image::imageops::resize(
         &image,
         pw,
         ph,
-        screenshots::image::imageops::FilterType::Triangle,
+        xcap::image::imageops::FilterType::Triangle,
     );
     let mut bytes = std::io::Cursor::new(Vec::new());
-    screenshots::image::DynamicImage::ImageRgba8(preview)
-        .write_to(&mut bytes, screenshots::image::ImageFormat::Png)
+    xcap::image::DynamicImage::ImageRgba8(preview)
+        .write_to(&mut bytes, xcap::image::ImageFormat::Png)
         .map_err(|e| format!("Could not encode the display preview: {e}"))?;
     let capture_id = state.capture_sequence.fetch_add(1, Ordering::Relaxed) + 1;
     require_computer_control(state)?;
@@ -805,18 +808,18 @@ fn capture_screen_data(
         .lock()
         .map_err(|_| "Desktop control is unavailable.".to_string())? = Some(CaptureBounds {
         capture_id,
-        monitor_id: d.id,
-        x: d.x,
-        y: d.y,
-        display_width: d.width,
-        display_height: d.height,
+        monitor_id: d_id,
+        x: d_x,
+        y: d_y,
+        display_width: d_width,
+        display_height: d_height,
         preview_width: pw,
         preview_height: ph,
         captured_at: Instant::now(),
     });
     Ok(ScreenCapture {
         capture_id,
-        monitor_id: d.id,
+        monitor_id: d_id,
         width: pw,
         height: ph,
         data_url: format!(
@@ -906,16 +909,15 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState) -> Result<
         } else {
             None
         };
-    let screen_is_unchanged = Screen::all()
+    let screen_is_unchanged = Monitor::all()
         .map_err(|e| format!("Could not validate the captured display: {e}"))?
         .iter()
         .any(|screen| {
-            let display = screen.display_info;
-            display.id == bounds.monitor_id
-                && display.x == bounds.x
-                && display.y == bounds.y
-                && display.width == bounds.display_width
-                && display.height == bounds.display_height
+            screen.id().ok() == Some(bounds.monitor_id)
+                && screen.x().ok() == Some(bounds.x)
+                && screen.y().ok() == Some(bounds.y)
+                && screen.width().ok() == Some(bounds.display_width)
+                && screen.height().ok() == Some(bounds.display_height)
         });
     if !screen_is_unchanged {
         return Err(
@@ -2266,10 +2268,9 @@ fn monitor_for_app(app: &str) -> Option<u32> {
     let (x, y) = text.split_once(',')?;
     let x = x.trim().parse::<i64>().ok()?;
     let y = y.trim().parse::<i64>().ok()?;
-    Screen::all().ok()?.into_iter().find_map(|s| {
-        let d = s.display_info;
-        let (dx, dy, dw, dh) = (d.x as i64, d.y as i64, d.width as i64, d.height as i64);
-        (x >= dx && x < dx + dw && y >= dy && y < dy + dh).then_some(d.id)
+    Monitor::all().ok()?.into_iter().find_map(|s| {
+        let (dx, dy, dw, dh) = (s.x().ok()? as i64, s.y().ok()? as i64, s.width().ok()? as i64, s.height().ok()? as i64);
+        (x >= dx && x < dx + dw && y >= dy && y < dy + dh).then(|| s.id().ok()).flatten()
     })
 }
 

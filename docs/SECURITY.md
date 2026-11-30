@@ -8,6 +8,8 @@ Appearance, local endpoint/model selection, and access preference are stored in 
 
 Prompts and the current chat context are sent to the configured local model service when the user sends a message. Agent activity is kept in memory only. Appearance preferences (theme, font, sizing, bubble styling, and a resized background image), plus regular chat history, are stored in local app storage. File contents and terminal output are sent to the configured local model as tool results. Deleting history removes it from Local Orbit but does not claim a secure forensic erase of the storage device.
 
+Local Orbit does not require an account and does not send chat history, settings, or activity logs to the project. Automatic update checks (which users can disable) contact the configured public GitHub release manifest and may reveal the normal network request metadata and installed app version to GitHub. Checks do not install anything; users choose when to install a release.
+
 ## Agent tools
 
 - **Ask before actions** is the default. The model can request a tool, but Local Orbit shows its input and waits for per-action approval before invoking Rust.

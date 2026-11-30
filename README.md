@@ -83,9 +83,9 @@ git commit -m "Describe the change"
 git push -u origin feature/my-change
 ```
 
-Review the diff before committing with `git status` and `git diff`. The `.gitignore` excludes build output such as `src-tauri/target-user-build-v2`, so compiled executables do not get pushed with the source. Keep source assets, such as icons, in Git when the app needs them to build. Only push source changes to GitHub when you explicitly ask; push a feature branch for review, then merge it to `main` when you want that change in the stable build.
+Review the diff before committing with `git status` and `git diff`. The `.gitignore` excludes the local release and Dev build folders, so compiled executables do not get pushed with the source. Keep source assets, such as icons, in Git when the app needs them to build. Push a feature branch for review, then merge it to `main` when you want that change in the stable build.
 
-After changes are reviewed and merged into `main`, a maintainer can publish a release by pushing a version tag such as `v0.1.1`. The GitHub Actions release workflow builds the Windows app and publishes its release files. Updater signing keys belong in GitHub Actions secrets; never add them to the repository.
+After changes are reviewed and merged into `main`, update the app version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.lock`, then push a matching version tag such as `v0.1.2`. GitHub Actions audits the Windows dependencies, builds and signs the Windows app, and publishes the installers plus updater manifest. Installed apps check GitHub at startup and in Settings; users choose whether to install. Updater signing keys belong in GitHub Actions secrets; never add them to the repository. Dev builds do not publish updates on their own.
 
 
 

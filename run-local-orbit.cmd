@@ -3,7 +3,7 @@ setlocal
 
 set "PROJECT_ROOT=%~dp0"
 set "TAURI_ROOT=%PROJECT_ROOT%src-tauri"
-set "BUILD_DIR=%TAURI_ROOT%\target-user-build-v2"
+set "BUILD_DIR=%TAURI_ROOT%\target-dev"
 set "APP_PATH=%BUILD_DIR%\release\local-orbit.exe"
 
 pushd "%TAURI_ROOT%"

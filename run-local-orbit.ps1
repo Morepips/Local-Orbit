@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSCommandPath
 $tauriRoot = Join-Path $projectRoot 'src-tauri'
-$buildDir = Join-Path $tauriRoot 'target-user-build-v2'
+$buildDir = Join-Path $tauriRoot 'target-dev'
 $appPath = Join-Path $buildDir 'release\local-orbit.exe'
 
 Push-Location $tauriRoot

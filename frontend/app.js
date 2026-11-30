@@ -24,6 +24,8 @@ let busy = false;
 // per-chat choice from the composer.
 let incognitoChat = false;
 let saveHistory = true;
+let automaticUpdateChecks = true;
+let pendingUpdateVersion = null;
 let activePage = 'chat';
 let pageHistory = ['chat'];
 let pageHistoryIndex = 0;
@@ -311,6 +313,7 @@ function loadAppSettings() {
     }
     if (saved.accessMode === 'full' || saved.accessMode === 'ask') savedAccessPreference = saved.accessMode;
     if (typeof saved.saveHistory === 'boolean') saveHistory = saved.saveHistory;
+    if (typeof saved.automaticUpdateChecks === 'boolean') automaticUpdateChecks = saved.automaticUpdateChecks;
     if (saved.generation && typeof saved.generation === 'object') {
       generationSettings = { ...generationDefaults, ...saved.generation };
       for (const key of ['temperature', 'topP', 'presencePenalty', 'frequencyPenalty']) {
@@ -324,7 +327,7 @@ function loadAppSettings() {
   } catch { /* Use safe defaults if stored settings are invalid. */ }
 }
 function persistAppSettings() {
-  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify({ endpoint, model: preferredModel || selectedModel, modelExplicit: modelPreferenceExplicit, accessMode: savedAccessPreference, saveHistory, generation: generationSettings })); }
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify({ endpoint, model: preferredModel || selectedModel, modelExplicit: modelPreferenceExplicit, accessMode: savedAccessPreference, saveHistory, automaticUpdateChecks, generation: generationSettings })); }
   catch { toast('Could not save settings on this device'); }
 }
 function syncGenerationControls() {
@@ -1227,10 +1230,7 @@ function addMsg(role, text) {
   wrapper.append(label, bubble); $('messages').append(wrapper);
   if (thinking) {
     bubble.className += ' thinking-indicator'; bubble.setAttribute('role', 'status'); bubble.setAttribute('aria-label', 'Local Orbit is thinking');
-    const word = document.createElement('span'); word.textContent = 'Thinking';
-    const dots = document.createElement('span'); dots.className = 'thinking-dots'; dots.setAttribute('aria-hidden', 'true');
-    for (let i = 0; i < 3; i += 1) dots.append(document.createElement('i'));
-    bubble.append(word, dots);
+    bubble.textContent = 'Thinking';
   } else if (role === 'assistant') renderAssistantMarkdown(bubble, text);
   else bubble.textContent = text;
   scheduleWorkspaceBottomScroll(true); return wrapper;
@@ -1383,6 +1383,8 @@ document.addEventListener('click', (event) => {
     case 'toggle-reduce-motion': updatePref('reduceMotion', !prefs.reduceMotion); toast(prefs.reduceMotion ? 'Reduced motion enabled' : 'Reduced motion disabled'); break;
     case 'toggle-incognito': toggleIncognito(); break;
     case 'toggle-history-saving': toggleHistorySaving(); break;
+    case 'toggle-auto-updates': automaticUpdateChecks = !automaticUpdateChecks; element.setAttribute('aria-checked', String(automaticUpdateChecks)); persistAppSettings(); if (automaticUpdateChecks) checkForUpdate({ automatic: true }); break;
+    case 'install-update': installAvailableUpdate(); break;
     case 'window-minimize': invoke?.('minimize_main_window').catch((error) => toast('Could not minimize Local Orbit: ' + String(error))); break;
     case 'window-toggle-maximize': invoke?.('toggle_maximize_main_window').catch((error) => toast('Could not resize Local Orbit: ' + String(error))); break;
     case 'window-close': invoke?.('close_main_window').catch((error) => toast('Could not close Local Orbit: ' + String(error))); break;
@@ -1456,6 +1458,7 @@ loadLearning();
 $('endpoint').value = endpoint;
 updateIncognitoUi();
 if ($('historySavingToggle')) $('historySavingToggle').setAttribute('aria-checked', String(saveHistory));
+if ($('automaticUpdateToggle')) $('automaticUpdateToggle').setAttribute('aria-checked', String(automaticUpdateChecks));
 loadPrefs();
 window.matchMedia?.('(prefers-color-scheme: light)').addEventListener?.('change', () => { if (prefs.colorScheme === 'system') applyColorScheme(); });
 window.matchMedia?.('(prefers-reduced-motion: reduce)').addEventListener?.('change', (event) => { if (!prefs.reduceMotion) document.body.classList.toggle('reduce-motion', event.matches); });
@@ -1473,15 +1476,37 @@ if (invoke) {
   setAccessMode(savedAccessPreference, true);
   invoke('agent_home_directory').then((path) => { homeDirectory = path; }).catch(() => {});
   connectProvider();
+  if (automaticUpdateChecks) window.setTimeout(() => checkForUpdate({ automatic: true }), 6000);
 }
 
-async function checkForUpdate() {
+function updateReadyUi(version) {
+  pendingUpdateVersion = version || null;
+  const status = $('updateStatus');
+  const install = $('installUpdateButton');
+  if (status) status.textContent = version ? `Version ${version} is ready to install.` : 'No update is waiting to install.';
+  if (install) install.classList.toggle('hide', !version);
+}
+async function installAvailableUpdate() {
   try {
-    toast('Checking for updates...');
+    if (!pendingUpdateVersion) {
+      await checkForUpdate();
+      if (!pendingUpdateVersion) return;
+    }
+    if (confirm(`Install Local Orbit ${pendingUpdateVersion} and restart?`)) await invoke('install_update');
+  } catch (error) { toast('Update install failed: ' + String(error)); }
+}
+async function checkForUpdate({ automatic = false } = {}) {
+  try {
+    if (!automatic) toast('Checking for updates...');
     const version = await invoke('check_for_update');
-    if (!version) { toast('You are on the latest version'); return; }
-    if (confirm('Version ' + version + ' is available. Install and restart?')) await invoke('install_update');
-  } catch (error) { toast('Update check failed: ' + String(error)); }
+    updateReadyUi(version);
+    if (!version) { if (!automatic) toast('You are on the latest version'); return; }
+    if (automatic) toast(`Local Orbit ${version} is ready · open Settings to install`);
+    else if (confirm(`Version ${version} is available. Install and restart?`)) await invoke('install_update');
+  } catch (error) {
+    updateReadyUi(null);
+    if (!automatic) toast('Update check failed: ' + String(error));
+  }
 }
 
 const PROFILE_KEY = 'localOrbitProfile';

@@ -1,6 +1,7 @@
 target/
 src-tauri/target-user-build/
 src-tauri/target-user-build-*/
+src-tauri/target-dev/
 work/
 node_modules/
 *.bak
