@@ -47,7 +47,7 @@ use windows::Win32::{
             UIA_TogglePatternId,
         },
         Shell::ShellExecuteW,
-        WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE},
+        WindowsAndMessaging::{GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE},
         WindowsAndMessaging::{
             GetCursorPos, PeekMessageW, SetCursorPos, MSG, PM_REMOVE, SW_SHOWNORMAL, WM_HOTKEY,
         },
@@ -1217,8 +1217,13 @@ fn focus_desktop_window(window_filter: &str, state: &AgentState) -> Result<Strin
             }
             require_computer_control(state)?;
             if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
-            if !SetForegroundWindow(hwnd).as_bool() {
-                return Err(format!("Windows would not bring '{title}' to the front."));
+            if GetForegroundWindow() != hwnd {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if GetForegroundWindow() != hwnd {
+                return Err(format!(
+                    "Windows did not bring '{title}' to the front. The window is already open. Inspect its accessible controls and invoke a named control if available. For mouse coordinates or keyboard input, ask the user to bring the target window forward."
+                ));
             }
             return Ok(format!("Focused '{title}' using native Windows controls."));
         }
