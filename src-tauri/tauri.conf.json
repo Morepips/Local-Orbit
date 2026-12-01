@@ -15,8 +15,8 @@
         "title": "Local Orbit",
         "width": 1320,
         "height": 860,
-        "minWidth": 820,
-        "minHeight": 600,
+        "minWidth": 540,
+        "minHeight": 460,
         "resizable": true,
         "decorations": false,
         "transparent": true

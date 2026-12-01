@@ -15,18 +15,20 @@ The agent can run commands with your Windows account's full permissions and cont
 ## What it does
 
 - Chats with any model served by a local OpenAI-compatible endpoint. Localhost only, no API keys, no cloud.
+- Type `/run Get-Date` to execute an exact PowerShell command using the current approval mode. Natural-language requests still use the model.
 - Model switching, generation settings, optional thinking mode, and a speed readout per reply.
-- Agent tools for files, the terminal, Windows UI Automation, and screen capture with mouse and keyboard input. Needs a model that supports tool calling.
+- Agent tools for files, the terminal, Windows UI Automation, and screen capture with Windows OCR and mouse and keyboard input. Needs a model that supports tool calling.
 - Ask and Full access modes, with each action visible while it runs.
-- Editable skills, local chat history, and an Incognito option per chat.
-- Ten appearance presets, including Liquid Glass styles.
+- A click-through desktop overlay with a pointer marker. Press **Shift + Esc** or click **Stop** to cancel the current turn.
+- Editable skills with templates, local chat history, and an Incognito option per chat.
+- Thirteen appearance presets, including Liquid Glass styles.
 - Update check against GitHub releases. You choose whether to install.
 
 ## Install
 
 Download the latest installer from [Releases](https://github.com/Morepips/Local-Orbit/releases). Windows may show a SmartScreen warning because the installer is not code-signed with a Windows certificate. Windows only for now.
 
-You also need a local model server running that exposes an OpenAI-compatible `/v1` endpoint. Open the app settings, enter the endpoint, and connect.
+You also need a local model server that exposes an OpenAI-compatible `/v1` endpoint. In **Settings → Local AI**, choose an Ollama, LM Studio, or llama.cpp preset, or enter a custom local endpoint, then connect.
 
 ## Build from source
 
@@ -43,7 +45,7 @@ To build an installer, run `cargo tauri build`. The `run-local-orbit.cmd` script
 ## Privacy and security
 
 - The Rust backend makes all network requests, and only to loopback HTTP endpoints, with redirects disabled.
-- Screen captures go only to your local endpoint, stay in memory, and are stripped from saved history.
+- Raw screen captures and screenshot OCR go only to your local endpoint, stay in memory, and are stripped from saved history. Assistant replies may include text read from the screen.
 - Chat history stays on your device and can be deleted per chat or wiped in settings.
 - The frontend has no direct filesystem, shell, or mouse access. It goes through a small set of Rust commands.
 
@@ -53,7 +55,7 @@ More detail is in [docs/SECURITY.md](docs/SECURITY.md). Plans are in [docs/ROADM
 
 `main` is the stable branch. Work on a feature branch and open a pull request.
 
-To release, bump the version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.lock`, then push a matching tag such as `v0.1.2`. GitHub Actions audits dependencies, builds and signs the app, and publishes the installers. Signing keys live in GitHub Actions secrets and never in the repository.
+To release, bump the version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.lock`, then push a matching tag such as `v0.1.2`. GitHub Actions audits dependencies, builds the installers, and signs Tauri updater artifacts. Windows publisher trust requires separate Authenticode signing of the app and installer. Keep signing keys out of the repository. [Microsoft's Windows code signing guidance](https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options)
 
 ## Notes
 
