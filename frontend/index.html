@@ -112,7 +112,7 @@
   </div>
   <div class="drawer" id="drawer" aria-hidden="true">
     <section class="panel" role="dialog" aria-modal="true" aria-labelledby="panelTitle">
-      <div class="panelhead"><h2 id="panelTitle">Settings</h2><button class="close" data-action="close-settings" aria-label="Close settings">×</button></div>
+      <div class="panelhead"><h2 id="panelTitle">Settings</h2><button class="close" data-action="close-settings" aria-label="Close settings"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></svg></button></div>
       <div class="settings-layout">
       <nav class="tabs" aria-label="Settings sections">
         <label class="settings-search"><span aria-hidden="true">⌕</span><input id="settingsSearch" type="search" placeholder="Search" autocomplete="off" aria-label="Search settings"></label><div class="settings-search-status" id="settingsSearchStatus" aria-live="polite"></div>
@@ -120,7 +120,7 @@
       </nav>
       <div class="settings-content">
       <div class="settings-search-empty hide" id="settingsSearchEmpty">No settings match that search.</div>
-      <div class="pane hide" id="pane-profile"><div class="section-heading"><h3>Profile</h3><p>Make Local Orbit feel like yours.</p></div><div class="setting"><div class="settingtop"><div><b>Profile photo</b><p>Stays on this computer. PNG, JPEG or WebP.</p></div><div class="avatar" id="profileAvatar" style="width:56px;height:56px;font-size:18px">U</div></div><input class="textinput" type="file" accept="image/*" id="profilePhoto"><button class="subtle" id="profilePhotoRemove">Remove photo</button></div><div class="setting"><div class="settingtop"><div><b>What should Local Orbit call you?</b><p>Only this nickname is sent to your local model so it can greet you by name.</p></div><input class="select" id="profileCall" maxlength="30" placeholder="Nickname" style="width:220px"></div></div></div>
+      <div class="pane hide" id="pane-profile"><div class="section-heading"><h3>Profile</h3><p>Make Local Orbit feel like yours.</p></div><div class="setting"><div class="settingtop"><div><b>Profile photo</b><p>Choose an image, then drag and zoom it into a circle. It stays on this computer.</p></div><div class="avatar" id="profileAvatar" style="width:56px;height:56px;font-size:18px">U</div></div><input class="textinput" type="file" accept="image/*" id="profilePhoto"><button class="subtle" id="profilePhotoRemove">Remove photo</button></div><div class="setting"><div class="settingtop"><div><b>What should Local Orbit call you?</b><p>Only this nickname is sent to your local model so it can greet you by name.</p></div><input class="select" id="profileCall" maxlength="30" placeholder="Nickname" style="width:220px"></div></div></div>
       <div class="pane hide" id="pane-providers">
         <div class="section-heading"><h3>Local AI</h3><p>Choose and tune the model that powers Orbit.</p></div>
         <div class="setting"><b>Your local model service</b><p>Connect Ollama, LM Studio, llama.cpp, or another OpenAI-compatible server running on this computer.</p></div>
@@ -170,6 +170,14 @@
       </div>
     </section>
   </div>
+  <dialog class="profile-crop-dialog" id="profileCropDialog" aria-labelledby="profileCropTitle" aria-describedby="profileCropHelp">
+    <h2 id="profileCropTitle">Crop profile photo</h2>
+    <p id="profileCropHelp">Drag the photo to position it. Adjust zoom until it looks right.</p>
+    <div class="profile-crop-viewport" id="profileCropStage" role="img" aria-label="Circular preview of your profile photo"><img id="profileCropImage" alt="" draggable="false"></div>
+    <div class="profile-crop-zoom"><label for="profileCropZoom">Zoom</label><output id="profileCropZoomValue">100%</output><input class="range full" id="profileCropZoom" type="range" min="1" max="3" step="0.01" value="1"></div>
+    <button class="subtle profile-crop-center" data-action="center-profile-crop">Center photo</button>
+    <div class="dialog-actions"><button class="subtle" data-action="cancel-profile-crop">Cancel</button><button class="actionbtn compact" data-action="save-profile-crop">Use photo</button></div>
+  </dialog>
   <dialog class="full-access-dialog" id="fullAccessDialog" aria-labelledby="fullAccessTitle">
     <div class="eyebrow">SESSION ACCESS</div><h2 id="fullAccessTitle">Enable Full access?</h2>
     <p>Local Orbit can read and change files anywhere your account can access, run terminal commands as you, and use screen and mouse control when your request needs it. Commands may access the network or affect files outside any project.</p>

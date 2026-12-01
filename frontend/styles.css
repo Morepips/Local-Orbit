@@ -432,3 +432,26 @@ body{width:calc(100vw / var(--app-zoom,1));height:calc(100vh / var(--app-zoom,1)
 .workspace::-webkit-scrollbar-button:single-button,
 .workspace::-webkit-scrollbar-button:vertical:start:decrement,
 .workspace::-webkit-scrollbar-button:vertical:end:increment{display:none!important;width:0!important;height:0!important;min-width:0!important;min-height:0!important;-webkit-appearance:none!important;background:transparent!important;border:0!important}
+
+/* Profile image selection: a direct, draggable circular crop. */
+.profile-crop-dialog{width:min(430px,calc(100vw - 28px));max-width:none;max-height:calc(100vh - 32px);margin:auto;padding:24px;border:1px solid var(--line);border-radius:20px;background:var(--panel);color:var(--text);box-shadow:0 24px 90px #0009;overflow:auto}
+.profile-crop-dialog::backdrop{background:rgba(0,0,0,.68);backdrop-filter:blur(5px)}
+.profile-crop-dialog h2{margin:0 0 6px;font-size:20px;letter-spacing:-.35px}
+.profile-crop-dialog>p{margin:0 0 20px;color:var(--muted);font-size:12px;line-height:1.5}
+.profile-crop-viewport{position:relative;width:min(256px,68vw);aspect-ratio:1;margin:0 auto 18px;overflow:hidden;border:1px solid color-mix(in srgb,var(--accent) 24%,var(--line));border-radius:50%;background:#080a0b;box-shadow:0 8px 28px #0005;cursor:grab;touch-action:none;user-select:none}
+.profile-crop-viewport:active{cursor:grabbing}
+.profile-crop-viewport img{position:absolute;top:0;left:0;max-width:none;max-height:none;pointer-events:none;user-select:none;-webkit-user-drag:none}
+.profile-crop-zoom{display:grid;grid-template-columns:1fr auto;align-items:center;gap:7px 12px;margin:0 0 6px}
+.profile-crop-zoom label{font-size:12px;font-weight:650}
+.profile-crop-zoom output{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.profile-crop-zoom input{grid-column:1/-1;width:100%;margin:0}
+.profile-crop-center{display:block;margin:5px auto 12px}
+.profile-crop-dialog .dialog-actions{justify-content:space-between;margin-top:8px}
+.profile-crop-dialog .dialog-actions button{width:auto;min-width:94px;margin:0}
+.profile-crop-dialog .dialog-actions .actionbtn{margin-left:auto}
+
+/* A quieter Settings close control sits cleanly inside the header edge. */
+.panelhead>.close{display:grid;place-items:center;width:32px;height:32px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--muted);font-size:0;transition:background .14s,color .14s}
+.panelhead>.close svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round}
+.panelhead>.close:hover{background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text)}
+.panelhead>.close:active{background:color-mix(in srgb,var(--text) 13%,transparent)}

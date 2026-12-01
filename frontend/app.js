@@ -1365,6 +1365,9 @@ document.addEventListener('click', (event) => {
     case 'show-about': $('aboutDialog').showModal(); break;
     case 'close-info-dialog': if ($('shortcutsDialog').open) $('shortcutsDialog').close(); if ($('aboutDialog').open) $('aboutDialog').close(); break;
     case 'close-settings': closeSettings(); break;
+    case 'cancel-profile-crop': closeProfileCrop(); break;
+    case 'center-profile-crop': centerProfileCrop(); break;
+    case 'save-profile-crop': saveProfileCrop(); break;
     case 'connect': connectProvider(); break;
     case 'reset-generation': resetGenerationSettings(); break;
     case 'new-chat': newChat(); break;
@@ -1511,7 +1514,7 @@ async function checkForUpdate({ automatic = false } = {}) {
 
 const PROFILE_KEY = 'localOrbitProfile';
 function loadProfile() { try { return JSON.parse(localStorage.getItem(PROFILE_KEY) || '{}'); } catch { return {}; } }
-function updateProfile(patch) { const p = Object.assign(loadProfile(), patch); try { localStorage.setItem(PROFILE_KEY, JSON.stringify(p)); } catch {} renderProfile(); }
+function updateProfile(patch) { const p = Object.assign(loadProfile(), patch); try { localStorage.setItem(PROFILE_KEY, JSON.stringify(p)); renderProfile(); return true; } catch { toast('Could not save your profile on this device'); return false; } }
 function profileInitials(p) { const n = (p.callName || '').trim(); if (!n) return 'U'; const parts = n.split(/\s+/); return ((parts[0][0] || '') + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase(); }
 function renderProfile() {
   const p = loadProfile();
@@ -1524,6 +1527,117 @@ function renderProfile() {
   const c = document.getElementById('profileCall'); if (c && document.activeElement !== c) c.value = p.callName || '';
 }
 function profilePrompt() { const p = loadProfile(); const n = String(p.callName || '').replace(/[^\w .'-]/g, '').trim(); return n ? ' The user prefers to be called ' + n + '.' : ''; }
+let cropImage = null;
+let cropImageUrl = '';
+let cropBaseScale = 0;
+let cropZoom = 1;
+let cropX = 0;
+let cropY = 0;
+let cropDrag = null;
+function updateProfileCrop(center = false) {
+  if (!cropImage) return;
+  const stage = $('profileCropStage');
+  const preview = $('profileCropImage');
+  const diameter = stage.clientWidth;
+  if (!diameter) return;
+  const previousScale = cropBaseScale * cropZoom;
+  const focusX = previousScale ? (diameter / 2 - cropX) / previousScale : cropImage.naturalWidth / 2;
+  const focusY = previousScale ? (diameter / 2 - cropY) / previousScale : cropImage.naturalHeight / 2;
+  cropZoom = Number($('profileCropZoom').value) || 1;
+  cropBaseScale = Math.max(diameter / cropImage.naturalWidth, diameter / cropImage.naturalHeight);
+  const scale = cropBaseScale * cropZoom;
+  const width = cropImage.naturalWidth * scale;
+  const height = cropImage.naturalHeight * scale;
+  cropX = center || !previousScale ? (diameter - width) / 2 : diameter / 2 - focusX * scale;
+  cropY = center || !previousScale ? (diameter - height) / 2 : diameter / 2 - focusY * scale;
+  cropX = Math.min(0, Math.max(diameter - width, cropX));
+  cropY = Math.min(0, Math.max(diameter - height, cropY));
+  preview.style.width = `${width}px`;
+  preview.style.height = `${height}px`;
+  preview.style.left = `${cropX}px`;
+  preview.style.top = `${cropY}px`;
+  $('profileCropZoomValue').value = `${Math.round(cropZoom * 100)}%`;
+}
+function centerProfileCrop() {
+  if (!cropImage) return;
+  $('profileCropZoom').value = '1';
+  cropZoom = 1;
+  cropBaseScale = 0;
+  updateProfileCrop(true);
+}
+function clearProfileCrop() {
+  if (cropImageUrl) URL.revokeObjectURL(cropImageUrl);
+  cropImageUrl = '';
+  cropImage = null;
+  cropDrag = null;
+  $('profileCropImage').removeAttribute('src');
+  $('profilePhoto').value = '';
+}
+function closeProfileCrop() {
+  if ($('profileCropDialog').open) $('profileCropDialog').close();
+  else clearProfileCrop();
+}
+function saveProfileCrop() {
+  if (!cropImage) return;
+  const stage = $('profileCropStage');
+  const diameter = stage.clientWidth;
+  const size = 256;
+  const ratio = size / diameter;
+  const scale = cropBaseScale * cropZoom;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const context = canvas.getContext('2d');
+  if (!context) { toast('Could not crop that image'); return; }
+  context.beginPath();
+  context.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+  context.clip();
+  context.drawImage(cropImage, cropX * ratio, cropY * ratio, cropImage.naturalWidth * scale * ratio, cropImage.naturalHeight * scale * ratio);
+  if (updateProfile({ photo: canvas.toDataURL('image/png') })) closeProfileCrop();
+}
+function beginProfileCrop(file) {
+  if (!file || !file.type.startsWith('image/')) { toast('Choose a PNG, JPEG, or WebP image'); return; }
+  clearProfileCrop();
+  cropImage = $('profileCropImage');
+  cropImageUrl = URL.createObjectURL(file);
+  cropImage.onload = () => {
+    $('profileCropZoom').value = '1';
+    cropBaseScale = 0;
+    cropZoom = 1;
+    $('profileCropDialog').showModal();
+    requestAnimationFrame(() => updateProfileCrop(true));
+  };
+  cropImage.onerror = () => { toast('Could not read that image'); closeProfileCrop(); };
+  cropImage.src = cropImageUrl;
+}
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'profileCropZoom') updateProfileCrop();
+});
+document.getElementById('profileCropStage').addEventListener('pointerdown', (event) => {
+  if (!cropImage) return;
+  cropDrag = { x: event.clientX, y: event.clientY };
+  event.currentTarget.setPointerCapture(event.pointerId);
+  event.currentTarget.classList.add('dragging');
+});
+document.getElementById('profileCropStage').addEventListener('pointermove', (event) => {
+  if (!cropDrag || !cropImage) return;
+  const stage = $('profileCropStage');
+  const diameter = stage.clientWidth;
+  const width = cropImage.naturalWidth * cropBaseScale * cropZoom;
+  const height = cropImage.naturalHeight * cropBaseScale * cropZoom;
+  cropX = Math.min(0, Math.max(diameter - width, cropX + event.clientX - cropDrag.x));
+  cropY = Math.min(0, Math.max(diameter - height, cropY + event.clientY - cropDrag.y));
+  cropDrag = { x: event.clientX, y: event.clientY };
+  $('profileCropImage').style.left = `${cropX}px`;
+  $('profileCropImage').style.top = `${cropY}px`;
+});
+for (const eventName of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  document.getElementById('profileCropStage').addEventListener(eventName, (event) => {
+    cropDrag = null;
+    event.currentTarget.classList.remove('dragging');
+  });
+}
+document.getElementById('profileCropDialog').addEventListener('close', clearProfileCrop);
 document.addEventListener('input', (e) => {
   if (!e.target) return;
   if (e.target.id === 'profileCall') updateProfile({ callName: e.target.value.slice(0, 30) });
@@ -1531,10 +1645,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', (e) => {
   if (!e.target || e.target.id !== 'profilePhoto') return;
   const file = e.target.files && e.target.files[0]; if (!file) return;
-  const img = new Image(); const url = URL.createObjectURL(file);
-  img.onload = () => { const s = 128; const c = document.createElement('canvas'); c.width = s; c.height = s; const side = Math.min(img.width, img.height); c.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, s, s); URL.revokeObjectURL(url); updateProfile({ photo: c.toDataURL('image/jpeg', 0.85) }); };
-  img.onerror = () => { URL.revokeObjectURL(url); toast('Could not read that image'); };
-  img.src = url;
+  beginProfileCrop(file);
 });
 document.addEventListener('click', (e) => { if (e.target && e.target.id === 'profilePhotoRemove') updateProfile({ photo: '' }); });
 setTimeout(renderProfile, 0);
