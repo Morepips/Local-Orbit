@@ -6,6 +6,22 @@ const SETTINGS_KEY = 'local-orbit.settings.v1';
 const HISTORY_KEY = 'local-orbit.history.v1';
 const LEARNING_KEY = 'local-orbit.learning.v1';
 const ETA_KEY = 'local-orbit.eta-history.v1';
+
+function toolErrorHint(result) {
+  const text = String(result);
+  if (!text.startsWith('Tool error:')) return '';
+  if (/Access is denied|UnauthorizedAccess/i.test(text)) return '\nHint: this needs administrator rights. Retry without -AllUsers or machine-wide scope, or tell the user it needs admin.';
+  if (/device that was not a file|\bnul\b/i.test(text)) return '\nHint: this shell is PowerShell. Use $null instead of nul (for example 2>$null), or drop the redirect.';
+  if (/is not recognized|CommandNotFoundException/i.test(text)) return '\nHint: that command is not installed. Check with Get-Command, or try winget.';
+  if (/Cannot find path|PathNotFound|ItemNotFound/i.test(text)) return '\nHint: that path does not exist. List the parent folder first.';
+  return '';
+}
+
+function stallMessage(failedCalls, stalledRounds) {
+  const last = [...failedCalls].slice(-3).map((f) => f.split('[')[0].replace(/_/g, ' '));
+  const why = stalledRounds >= 3 ? 'my last 3 steps in a row failed' : 'this task is taking too many steps';
+  return `I stopped because ${why}.` + (last.length ? ` Last failed: ${last.join(', ')}.` : '') + ' Tell me what to try next, or open the tool activity above for the details.';
+}
 const defaults = { theme: 'midnight', colorScheme: 'system', font: 'system', codeFont: 'cascadia', terminalFont: 'cascadia', zoom: 100, reduceMotion: false, textSize: 14, opacity: 97, blur: 22, bubble: '#253a34', assistantBubble: '#315244', bubbleShape: 14, background: '', backgroundFit: 'cover', backgroundBlur: 8, smartBackground: true };
 const themes = ['midnight', 'nebula', 'rose', 'arctic', 'moss', 'ember', 'oled', 'glass', 'light', 'glass-light', 'graphite', 'deep-sea', 'paper'];
 const localApiPresets = {
@@ -922,6 +938,7 @@ async function runAgent(placeholder, generation) {
   if (isProcessRequest) rules.push('The user asks about processes or apps running on this computer. Use a read-only command appropriate to the current operating system and report only useful results.');
   if (needsDesktop && !isProcessRequest) rules.push('For a GUI task, use the built-in desktop tools first. When asked to open an app, call focus_app with its exact Start menu name and launch_if_closed. Call inspect_desktop with the target window title to read visible text and controls. Use click_ui_element for a clearly identified control. When accessibility does not expose the target, use capture_screen. Set text_only for reading labels or moving to explicit preview coordinates. Request the image for icons, layout, or ambiguous targets. Call click_mouse directly with coordinates from that capture when a click is needed; click_mouse already moves the pointer. Use the post-click image when supplied and stop when the requested result is confirmed. Use built-in screen capture for images, never shell scripts, temporary screenshot files, or read_file. Use a direct OS command only when the user requests it or the outcome is a system operation that does not require a GUI.');
   if (isMusicRequest) rules.push('For music, use only the service the user names. Use open_youtube only when they ask to play or watch on YouTube, and open_spotify only when they ask for Spotify. Follow the tool result exactly; never claim playback unless confirmed. Do not inspect or click Spotify after open_spotify.');
+  rules.push("For any question about this computer (installed software, driver or app versions, hardware, files, processes), never tell the user to run a command. Call run_terminal yourself and answer from its output. The shell is Windows PowerShell 5.1.");
   if (!needsDesktop && /\b(?:today|current|currently|latest|right now|weather|news|price|score|stock|exchange rate)\b/i.test(currentRequest)) rules.push('For current facts or weather, fetch a current result with run_terminal and answer from it. If you cannot verify it, say so.');
   const agentInstructions = rules.join('\n\n');
   if (messages[0]?.role !== 'system') messages.unshift({ role: 'system', content: agentInstructions });
@@ -979,7 +996,7 @@ async function runAgent(placeholder, generation) {
         continue;
       }
       const content = noProgress
-        ? 'I stopped because I could not make further progress. Open the tool activity above to see the last results.'
+        ? stallMessage(failedCalls, roundsWithoutProgress)
         : unsupportedClaim
           ? 'I could not confirm the action because no tool ran.'
           : response.content || 'The model returned no final message.';
@@ -1062,7 +1079,7 @@ async function runAgent(placeholder, generation) {
       } else if (String(decision.result).startsWith('__LOCAL_ORBIT_SCREEN__')) {
         const captured = JSON.parse(String(decision.result).slice('__LOCAL_ORBIT_SCREEN__'.length));
         screenContext = appendFreshScreenContext(call, captured, JSON.stringify({ capture_id: captured.capture_id, monitor_id: captured.monitor_id, width: captured.width, height: captured.height }), 'Current screen capture. Read it before acting.', !textOnlyScreenModels.has(screenModel) && !(JSON.parse(call.function.arguments).text_only === true && captured.screen_text?.trim()));
-      } else messages.push({ role: 'tool', tool_call_id: call.id, content: decision.result });
+      } else messages.push({ role: 'tool', tool_call_id: call.id, content: String(decision.result) + toolErrorHint(decision.result) });
 
     }
     if (screenContext) messages.push(screenContext);
