@@ -1529,6 +1529,8 @@ document.addEventListener('click', (event) => {
     case 'toggle-history-saving': toggleHistorySaving(); break;
     case 'toggle-auto-updates': automaticUpdateChecks = !automaticUpdateChecks; element.setAttribute('aria-checked', String(automaticUpdateChecks)); persistAppSettings(); if (automaticUpdateChecks) checkForUpdate({ automatic: true }); break;
     case 'install-update': installAvailableUpdate(); break;
+    case 'cancel-update': $('updateDialog').close(); break;
+    case 'confirm-update': confirmOrbitUpdate(); break;
     case 'window-minimize': invoke?.('minimize_main_window').catch((error) => toast('Could not minimize Orbit: ' + String(error))); break;
     case 'window-toggle-maximize': invoke?.('toggle_maximize_main_window').catch((error) => toast('Could not resize Orbit: ' + String(error))); break;
     case 'window-close': invoke?.('close_main_window').catch((error) => toast('Could not close Orbit: ' + String(error))); break;
@@ -1665,14 +1667,38 @@ function showUpdateBanner(version) {
   bar.replaceChildren(label, go, later);
 }
 async function installAvailableUpdate() {
-  try {
-    if (!pendingUpdateVersion) {
-      await checkForUpdate();
-      if (!pendingUpdateVersion) return;
-    }
-    if (confirm(`Install Orbit ${pendingUpdateVersion} and restart?`)) await invoke('install_update');
-  } catch (error) { toast('Update install failed: ' + String(error)); }
+  const dialog = $('updateDialog');
+  if ((await orbitBuildInfo)?.development || dialog.open) return;
+  if (!pendingUpdateVersion) await checkForUpdate();
+  if (!pendingUpdateVersion || dialog.open) return;
+  dialog.dataset.version = pendingUpdateVersion;
+  $('updateTitle').textContent = `Update to Orbit ${pendingUpdateVersion}?`;
+  $('updateInstallStatus').classList.add('hide');
+  dialog.showModal();
 }
+
+$('updateDialog').addEventListener('cancel', (event) => {
+  if ($('confirmUpdate').disabled) event.preventDefault();
+});
+
+async function confirmOrbitUpdate() {
+  const dialog = $('updateDialog');
+  const confirmButton = $('confirmUpdate');
+  const cancelButton = $('cancelUpdate');
+  if (!dialog.open || confirmButton.disabled) return;
+  const status = $('updateInstallStatus');
+  confirmButton.disabled = cancelButton.disabled = true;
+  status.textContent = 'Downloading and installing the update…';
+  status.classList.remove('hide');
+  try {
+    await invoke('install_update', { expectedVersion: dialog.dataset.version });
+  } catch (error) {
+    status.textContent = `Update failed. ${error}`;
+  } finally {
+    confirmButton.disabled = cancelButton.disabled = false;
+  }
+}
+
 async function checkForUpdate({ automatic = false } = {}) {
   if ((await orbitBuildInfo)?.development) return;
   try {

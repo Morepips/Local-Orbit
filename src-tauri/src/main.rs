@@ -2412,20 +2412,19 @@ async fn check_for_update(app: tauri::AppHandle) -> Result<Option<String>, Strin
 }
 
 #[tauri::command]
-async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+async fn install_update(app: tauri::AppHandle, expected_version: String) -> Result<(), String> {
     if !updates_allowed(&app) {
         return Err("Rebuild Orbit Dev from source to update it.".into());
     }
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
-    if let Some(update) = updater.check().await.map_err(|e| e.to_string())? {
-        update
-            .download_and_install(|_, _| {}, || {})
-            .await
-            .map_err(|e| e.to_string())?;
-        app.restart();
+    let update = updater.check().await.map_err(|e| e.to_string())?
+        .ok_or("This update is no longer available. Check for updates again.")?;
+    if update.version != expected_version {
+        return Err("A different version is now available. Close this prompt and check for updates again.".into());
     }
-    Ok(())
+    update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+    app.restart();
 }
 
 

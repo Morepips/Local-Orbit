@@ -203,6 +203,18 @@
     <p>This choice is remembered across launches until you switch back to Ask before actions.</p>
     <div class="dialog-actions"><button class="subtle" data-action="cancel-full-access">Cancel</button><button class="actionbtn compact" data-action="confirm-full-access">Enable and remember</button></div>
   </dialog>
+  <dialog class="full-access-dialog update-dialog" id="updateDialog" aria-labelledby="updateTitle" aria-describedby="updateDescription">
+    <div class="update-dialog-heading">
+      <img src="./brand-mark.svg" alt="">
+      <div><div class="eyebrow">Software update</div><h2 id="updateTitle">Update Orbit</h2></div>
+    </div>
+    <p id="updateDescription">Orbit will restart after the update finishes installing.</p>
+    <p id="updateInstallStatus" class="hide" role="status" aria-live="polite"></p>
+    <div class="dialog-actions">
+      <button type="button" class="subtle" id="cancelUpdate" data-action="cancel-update" autofocus>Later</button>
+      <button type="button" class="actionbtn compact" id="confirmUpdate" data-action="confirm-update">Install and restart</button>
+    </div>
+  </dialog>
   <dialog class="full-access-dialog" id="wipeHistoryDialog" aria-labelledby="wipeHistoryTitle">
     <div class="eyebrow">CHAT HISTORY</div><h2 id="wipeHistoryTitle">Delete all saved chats?</h2>
     <p>This clears saved history and the current conversation from this device. This cannot be undone.</p>
