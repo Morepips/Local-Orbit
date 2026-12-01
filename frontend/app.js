@@ -664,7 +664,7 @@ function toolTitle(call) {
   return { title, detail, warning };
 }
 function createToolGroup(calls) {
-  const group = document.createElement('details'); group.className = 'tool-group'; group.open = true;
+  const group = document.createElement('details'); group.className = 'tool-group';
   const summary = document.createElement('summary'); summary.className = 'tool-group-summary';
   const commandsOnly = calls.every((call) => call.function.name === 'run_terminal');
   summary.textContent = commandsOnly ? 'Running commands…' : 'Using tools…';
@@ -676,7 +676,6 @@ function appendToolGroupCalls(toolGroup, calls) {
   toolGroup.calls.push(...calls);
   toolGroup.commandsOnly = toolGroup.calls.every((call) => call.function.name === 'run_terminal');
   toolGroup.summary.textContent = toolGroup.commandsOnly ? 'Running commands…' : 'Using tools…';
-  toolGroup.group.open = true;
 }
 function createToolCard(call, needsApproval, container = null) {
   const display = toolTitle(call);
@@ -830,6 +829,7 @@ function requestToolApproval(call, container = null, generation = conversationGe
     try { display = toolTitle(call); }
     catch { resolve({ approved: false, result: 'The tool arguments were malformed.' }); return; }
     const card = createToolCard(call, true, container);
+    if (container?.parentElement instanceof HTMLDetailsElement) container.parentElement.open = true;
     pendingApproval = { call, resolve, card, generation };
     workEtaActivity = 'Waiting for approval · ' + display.title;
     $('activityStatus').textContent = workEtaActivity;
@@ -948,6 +948,8 @@ async function runAgent(placeholder, generation) {
     compactCurrentAgentRound();
     let response;
     try {
+      workEtaActivity = 'Thinking';
+      updateWorkEta();
       response = await invoke('agent_chat', { endpoint, model: selectedModel, messages, generation: currentGenerationPayload(), turnId: generation });
     } catch (error) {
       if (generation !== conversationGeneration) return;
@@ -1009,6 +1011,9 @@ async function runAgent(placeholder, generation) {
         previousToolSucceeded = false;
         continue;
       }
+      const activityLabel = ({ open_youtube: 'Opening YouTube', run_terminal: 'Running terminal', inspect_desktop: 'Checking desktop', click_ui_element: 'Using desktop control', capture_screen: 'Capturing screen', move_mouse: 'Moving mouse', click_mouse: 'Clicking', scroll_mouse: 'Scrolling', type_text: 'Typing', press_key: 'Pressing a key', hotkey: 'Using keyboard shortcut', read_file: 'Reading file', write_file: 'Writing file', list_files: 'Checking files' })[call.function.name] || 'Working on task';
+      workEtaActivity = activityLabel;
+      updateWorkEta();
       const decision = accessMode === 'full'
         ? await (async () => {
           let card;
@@ -1029,9 +1034,7 @@ async function runAgent(placeholder, generation) {
         const captured = JSON.parse(String(decision.result).slice('__LOCAL_ORBIT_SCREEN__'.length));
         appendFreshScreenContext(call, captured, JSON.stringify({ capture_id: captured.capture_id, monitor_id: captured.monitor_id, width: captured.width, height: captured.height }), 'Current screen capture. Read it before acting.', !textOnlyScreenModels.has(screenModel) && !(JSON.parse(call.function.arguments).text_only === true && captured.screen_text?.trim()));
       } else messages.push({ role: 'tool', tool_call_id: call.id, content: decision.result });
-      const activityLabel = ({ open_youtube: 'Opening YouTube', run_terminal: 'Running terminal', inspect_desktop: 'Checking desktop', click_ui_element: 'Using desktop control', capture_screen: 'Capturing screen', move_mouse: 'Moving mouse', click_mouse: 'Clicking', scroll_mouse: 'Scrolling', type_text: 'Typing', press_key: 'Pressing a key', hotkey: 'Using keyboard shortcut', read_file: 'Reading file', write_file: 'Writing file', list_files: 'Checking files' })[call.function.name] || 'Working on task';
-      workEtaActivity = 'Working · ' + activityLabel;
-      updateWorkEta();
+
     }
     const toolStates = [...toolGroup.items.querySelectorAll('.tool-activity-status')].map((item) => item.textContent);
     const allCompleted = toolStates.length === toolGroup.calls.length && toolStates.every((state) => state === 'Completed');
@@ -1056,7 +1059,6 @@ async function runAgent(placeholder, generation) {
       }
       return toolTitle(call).title;
     }).join(' · ');
-    toolGroup.group.open = !allCompleted;
     {
       const lastMsg = messages[messages.length - 1];
       const only = toolGroup.calls.length === 1 && toolGroup.calls[0] && toolGroup.calls[0].function && toolGroup.calls[0].function.name === 'open_spotify';
@@ -1326,7 +1328,13 @@ async function sendMessage() {
     else await runDirectChat(placeholder, generation);
     if (generation === conversationGeneration) {
       const seconds = Math.max(0, (performance.now() - turnStartedAt) / 1000);
-      const meta = document.createElement('div'); meta.className = 'turn-meta turn-stats'; meta.textContent = turnStatsLabel(seconds);
+      const meta = document.createElement('details');
+      meta.className = 'turn-meta turn-stats';
+      const summary = document.createElement('summary');
+      summary.textContent = `${formatDuration(seconds)} · Performance`;
+      const metrics = document.createElement('div');
+      metrics.textContent = turnStatsLabel(seconds);
+      meta.append(summary, metrics);
       placeholder.after(meta);
     }
     if (generation === conversationGeneration) $('activityStatus').textContent = 'Reply received from ' + selectedModel;
