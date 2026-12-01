@@ -2333,6 +2333,7 @@ pub fn run() {
         .manage(AgentState::default())
         .manage(MouseOverlayState::default())
         .invoke_handler(tauri::generate_handler![
+            app_build_info,
             check_for_update,
             install_update,
             new_main_window,
@@ -2390,7 +2391,20 @@ mod tests {
 }
 
 #[tauri::command]
+fn app_build_info(app: AppHandle) -> Value {
+    json!({
+        "version": app.package_info().version.to_string(),
+        "development": app.config().identifier.ends_with(".dev") || cfg!(debug_assertions),
+    })
+}
+
+fn updates_allowed(app: &AppHandle) -> bool {
+    !app.config().identifier.ends_with(".dev") && !cfg!(debug_assertions)
+}
+
+#[tauri::command]
 async fn check_for_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    if !updates_allowed(&app) { return Ok(None); }
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
     let found = updater.check().await.map_err(|e| e.to_string())?;
@@ -2399,6 +2413,9 @@ async fn check_for_update(app: tauri::AppHandle) -> Result<Option<String>, Strin
 
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    if !updates_allowed(&app) {
+        return Err("Rebuild Orbit Dev from source to update it.".into());
+    }
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
     if let Some(update) = updater.check().await.map_err(|e| e.to_string())? {

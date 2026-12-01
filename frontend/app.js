@@ -1334,7 +1334,7 @@ function addMsg(role, text) {
   wrapper.append(label, bubble); $('messages').append(wrapper);
   if (thinking) {
     bubble.className += ' thinking-indicator'; bubble.setAttribute('role', 'status'); bubble.setAttribute('aria-label', 'Orbit is thinking');
-    bubble.textContent = 'Thinking';
+    bubble.textContent = 'Thinking…';
   } else if (role === 'assistant') renderAssistantMarkdown(bubble, text);
   else bubble.textContent = text;
   scheduleWorkspaceBottomScroll(true); return wrapper;
@@ -1628,6 +1628,18 @@ if (invoke) {
   window.setInterval(() => { if (automaticUpdateChecks) checkForUpdate({ automatic: true }); }, 4 * 60 * 60 * 1000);
 }
 
+const orbitBuildInfo = invoke ? invoke('app_build_info').catch(() => null) : Promise.resolve(null);
+orbitBuildInfo.then((build) => {
+  $('buildVersion').textContent = build ? `Orbit ${build.version}` : 'Version unavailable';
+  $('buildChannel').textContent = build?.development
+    ? 'Development build · rebuild from source to update.'
+    : build ? 'Stable channel' : '';
+  if (!build?.development) return;
+  $('updateStatus').textContent = 'Stable updates are unavailable in Orbit Dev.';
+  $('automaticUpdateToggle').disabled = true;
+  document.querySelectorAll('[data-action="check-update"]').forEach((button) => { button.disabled = true; });
+});
+
 function updateReadyUi(version) {
   pendingUpdateVersion = version || null;
   const status = $('updateStatus');
@@ -1656,13 +1668,14 @@ async function installAvailableUpdate() {
   } catch (error) { toast('Update install failed: ' + String(error)); }
 }
 async function checkForUpdate({ automatic = false } = {}) {
+  if ((await orbitBuildInfo)?.development) return;
   try {
     if (!automatic) toast('Checking for updates...');
     const version = await invoke('check_for_update');
     updateReadyUi(version);
     if (!version) { if (!automatic) toast('You are on the latest version'); return; }
     if (automatic) toast(`Orbit ${version} is ready · open Settings to install`);
-    else if (confirm(`Version ${version} is available. Install and restart?`)) await invoke('install_update');
+    else toast(`Orbit ${version} is ready to install`);
   } catch (error) {
     updateReadyUi(null);
     if (!automatic) toast('Update check failed: ' + String(error));
