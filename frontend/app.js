@@ -1662,3 +1662,31 @@ async function detectServers() {
     out.textContent = 'Found: ' + found.map((s) => s.name + ' (' + s.endpoint + ', ' + s.models.length + ' models)').join('; ') + '. Filled in the first one. Press Connect and list models.';
   } catch (error) { out.textContent = 'Scan failed: ' + String(error); }
 }
+
+// First-run setup: when no server is saved, scan for one and offer to connect.
+async function firstRunSetup() {
+  if (endpoint || !invoke) return;
+  const card = document.createElement('div');
+  card.id = 'firstRunCard';
+  card.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:50;max-width:340px;padding:14px 16px;border-radius:12px;background:#10171d;color:#e8eef4;border:1px solid #2b3a47;box-shadow:0 8px 24px rgba(0,0,0,.35);font-size:14px;line-height:1.4';
+  const text = document.createElement('p'); text.style.margin = '0 0 10px';
+  const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
+  card.append(text, row); document.body.append(card);
+  const button = (label, onClick) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'actionbtn'; b.textContent = label; b.addEventListener('click', onClick); return b; };
+  const dismiss = button('Dismiss', () => card.remove());
+  const nameOf = (s) => { const port = Number((s.endpoint.match(/:(\d+)\//) || [])[1]); return port === 11434 ? 'Ollama' : port === 1234 ? 'LM Studio' : port === 8080 ? 'llama.cpp' : 'a server on port ' + port; };
+  const scan = async () => {
+    row.replaceChildren(); text.textContent = 'Looking for a local model server...';
+    let found = [];
+    try { found = await invoke('detect_local_servers'); } catch { found = []; }
+    if (!found.length) {
+      text.textContent = 'No local model server found. Start one like Ollama (ollama.com) or LM Studio (lmstudio.ai), then scan again.';
+      row.append(button('Scan again', scan), dismiss); return;
+    }
+    const s = found[0];
+    text.textContent = 'Found ' + nameOf(s) + ' with ' + s.models.length + ' models. Connect to it? Your chats stay on this computer.';
+    row.append(button('Connect', async () => { $('endpoint').value = s.endpoint; if (await connectProvider()) card.remove(); }), dismiss);
+  };
+  await scan();
+}
+setTimeout(firstRunSetup, 1200);
