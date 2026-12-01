@@ -18,3 +18,12 @@ settings.json
 
 *bak*
 local-orbit-send/
+
+# Local settings, exports, and signing material
+.env.*
+!.env.example
+outputs/
+*.pem
+*.pfx
+*.p12
+*.key

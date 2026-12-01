@@ -16,9 +16,8 @@ use std::{
     collections::HashMap,
     fs,
     io::Read,
-    net::TcpStream,
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -57,97 +56,12 @@ use windows::Win32::{
 
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_TOOL_OUTPUT: usize = 48 * 1024;
-static LOCAL_AI_CHILDREN: OnceLock<Mutex<Vec<Child>>> = OnceLock::new();
 
 fn set_orbit_window_icon(window: &tauri::WebviewWindow) -> Result<(), String> {
     let icon = tauri::image::Image::new(include_bytes!("../icons/window-icon.rgba"), 128, 128);
     window
         .set_icon(icon)
         .map_err(|error| format!("Could not set the Orbit window icon: {error}"))
-}
-
-fn local_ai_children() -> &'static Mutex<Vec<Child>> {
-    LOCAL_AI_CHILDREN.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn local_ai_port_ready(port: u16) -> bool {
-    TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(250),
-    )
-    .is_ok()
-}
-
-#[cfg(windows)]
-#[tauri::command]
-fn ensure_local_ai_services(endpoint: String) -> Result<(), String> {
-    let url = local_endpoint(&endpoint)?;
-    if url.port_or_known_default() != Some(1235) {
-        return Ok(());
-    }
-
-    let ai_root = Path::new(r"C:\ai");
-    let python = Path::new(r"C:\Program Files\Python312\pythonw.exe");
-    let router = ai_root.join("router.py");
-    let llama_swap = ai_root.join(r"llama-swap\llama-swap.exe");
-    let config = ai_root.join("config.yaml");
-    if !python.is_file() || !router.is_file() || !llama_swap.is_file() || !config.is_file() {
-        return Err("The on-demand local AI files could not be found in C:\\ai.".into());
-    }
-
-    let mut children = local_ai_children()
-        .lock()
-        .map_err(|_| "Local AI process state is unavailable.".to_string())?;
-    children.retain_mut(|child| child.try_wait().ok().flatten().is_none());
-
-    if !local_ai_port_ready(1240) {
-        let child = Command::new(&llama_swap)
-            .args(["-config", config.to_string_lossy().as_ref(), "-listen", "127.0.0.1:1240"])
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|error| format!("Could not start the local model server: {error}"))?;
-        children.push(child);
-    }
-    if !local_ai_port_ready(1235) {
-        let child = Command::new(python)
-            .arg(&router)
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|error| format!("Could not start the local AI router: {error}"))?;
-        children.push(child);
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if local_ai_port_ready(1235) && local_ai_port_ready(1240) {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-    Err("The local AI services did not become ready within 15 seconds.".into())
-}
-
-#[cfg(not(windows))]
-#[tauri::command]
-fn ensure_local_ai_services(_endpoint: String) -> Result<(), String> {
-    Ok(())
-}
-
-fn stop_local_ai_services() {
-    let Ok(mut children) = local_ai_children().lock() else {
-        return;
-    };
-    for mut child in children.drain(..).rev() {
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill.exe")
-                .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                .creation_flags(0x08000000)
-                .status();
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
 }
 
 #[derive(Clone)]
@@ -590,24 +504,6 @@ fn api_url(endpoint: &str, route: &str) -> Result<Url, String> {
     base.set_path(&path);
     base.set_query(None);
     Ok(base)
-}
-
-fn agent_completion_target(endpoint: &str, model: String) -> Result<(Url, String), String> {
-    let mut url = api_url(endpoint, "chat/completions")?;
-    #[cfg(windows)]
-    if url.host_str() == Some("127.0.0.1")
-        && url.port() == Some(1235)
-        && url.path() == "/v1/chat/completions"
-        && matches!(model.as_str(), "auto" | "ai-big" | "ai-fast" | "ai-test")
-        && Path::new(r"C:\ai\router.py").is_file()
-        && local_ai_port_ready(1240)
-    {
-        // The bundled auto router always chooses ai-big for tool requests.
-        // Connect directly so cancellation can close the upstream request.
-        let _ = url.set_port(Some(1240));
-        return Ok((url, if model == "auto" { "ai-big".into() } else { model }));
-    }
-    Ok((url, model))
 }
 
 fn client() -> Result<Client, String> {
@@ -1816,7 +1712,7 @@ fn open_youtube_search(_song_title: &str, _state: &AgentState) -> Result<String,
 fn tool_definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{"name":"click_element","description":"FASTEST way to activate one exact, visible, enabled control by its accessible name using native Windows UI Automation. No screenshot or mouse coordinates needed. If the name is ambiguous, use inspect_desktop then click_ui_element with the exact window, control type, and match index. If the control has no safe accessibility action, use a fresh screenshot and click_mouse.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"app":{"type":"string","maxLength":80}},"required":["name"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"focus_app","description":"Bring an app window to the front by process or window name, for example Spotify, Brave, Settings. Call before acting in another app.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"required":["app"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"focus_app","description":"Focus an open app by window title. For a request to open an app, pass its exact Start menu name and set launch_if_closed. Inspect the new window after a launch request.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80},"launch_if_closed":{"type":"boolean"}},"required":["app"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_elements","description":"List up to 40 named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Orbit looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
@@ -1888,7 +1784,7 @@ async fn agent_chat_inner(
         return Err("Choose a model and enter a message first.".into());
     }
     let tools = relevant_tool_definitions(&messages);
-    let (url, model) = agent_completion_target(&endpoint, model)?;
+    let url = api_url(&endpoint, "chat/completions")?;
     let mut body = json!({"model":model,"messages":messages,"tools":tools,"tool_choice":"auto","stream":false});
     if let Some(settings) = generation { settings.apply_to(&mut body)?; }
     let chat_started = Instant::now(); let response = client()?.post(url).timeout(Duration::from_secs(180)).json(&body).send().await.map_err(|e| format!("Could not reach local AI: {e:?}"))?;
@@ -2053,7 +1949,7 @@ fn run_terminal_command(root: &Path, command: &str, state: &AgentState) -> Resul
     state.require_running_turn()?;
     #[cfg(windows)]
     let wrapped_command = format!(
-        "& {{ {} }}; if (-not $?) {{ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit 0",
+        "$ErrorActionPreference = 'Stop'\n& {{\n{}\n}}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}\nexit 0",
         command
     );
     #[cfg(windows)]
@@ -2193,7 +2089,37 @@ fn execute_agent_tool_inner(
     match name.as_str() {
         "click_element" => { let n = args.get("name").and_then(Value::as_str).ok_or("An element name is required.")?; let a = args.get("app").and_then(Value::as_str); click_accessible_element(n, a, None, None, false, state) }
         "focus_app" => {
-            if let Some(app_name) = args.get("app").and_then(Value::as_str) { if let Some(id) = monitor_for_app(app_name) { if let Ok(mut m) = state.active_monitor.lock() { *m = Some(id); } } } let a = args.get("app").and_then(Value::as_str).ok_or("An app name is required.")?; focus_desktop_window(a, state) }
+            let name = args.get("app").and_then(Value::as_str).unwrap_or("").trim();
+            if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+                return Err("Provide an app name of up to 80 characters.".into());
+            }
+            let launch = args.get("launch_if_closed").and_then(Value::as_bool).unwrap_or(false);
+            let result = focus_desktop_window(name, state);
+            #[cfg(windows)]
+            if launch && result.as_ref().is_err_and(|error| error.starts_with("No open window matched")) {
+                require_computer_control(state)?;
+                // Use an exact name from the registered Start menu list.
+                let encoded_name = base64::engine::general_purpose::STANDARD.encode(name);
+                let script = format!(
+                    "$appName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_name}'))\n\
+                     $apps = @(Get-StartApps | Where-Object Name -eq $appName)\n\
+                     if ($apps.Count -ne 1) {{ throw 'No unique app matched that exact Start menu name.' }}\n\
+                     Start-Process explorer.exe -ArgumentList ('shell:AppsFolder\\' + $apps[0].AppID)"
+                );
+                let home = user_home_directory()?;
+                run_terminal_command(&home, &script, state)?;
+                return Ok(format!("Requested Windows to open '{name}'. Inspect its window to confirm it launched."));
+            }
+            #[cfg(not(windows))]
+            let _ = launch;
+            result?;
+            if let Some(id) = monitor_for_app(name) {
+                if let Ok(mut monitor) = state.active_monitor.lock() {
+                    *monitor = Some(id);
+                }
+            }
+            Ok(format!("Focused '{name}'."))
+        }
         "list_elements" => { let a = args.get("app").and_then(Value::as_str).unwrap_or(""); inspect_desktop_ui(Some(a)) }
         "open_spotify" => { let q = args.get("query").and_then(Value::as_str).ok_or("A song and artist query is required.")?; let q = q.replace('+', " "); let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{:02X}", b) }).collect(); std::process::Command::new("explorer").arg(format!("spotify:search:{}", enc)).spawn().map_err(|e| format!("Could not open Spotify: {}", e))?; std::thread::sleep(std::time::Duration::from_millis(2500)); require_computer_control(state)?; { let _ = run_uia("focus", "", "Spotify"); require_computer_control(state)?; match run_uia("spotify_play", &q, "Spotify") { Ok(r) if r.starts_with("OK") => Ok(format!("Spotify confirmed: {}. Reply with one short line saying what is playing. Do not click or screenshot anything.", r)), Ok(r) => Ok(format!("Spotify status: {}. Do NOT click or take screenshots in Spotify. Tell the user exactly what is playing and that it may not be the requested song.", r)), Err(e) => Ok(format!("Spotify check failed ({}). Do NOT click or take screenshots in Spotify. Tell the user the search was opened.", e)) } } } "open_youtube" => {
             let song_title = args
@@ -2362,7 +2288,6 @@ fn toggle_maximize_main_window(window: tauri::WebviewWindow) -> Result<(), Strin
 
 #[tauri::command]
 fn close_main_window(app: AppHandle) -> Result<(), String> {
-    stop_local_ai_services();
     app.exit(0);
     Ok(())
 }
@@ -2375,7 +2300,6 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                stop_local_ai_services();
                 window.app_handle().exit(0);
             }
         })
@@ -2417,7 +2341,6 @@ pub fn run() {
             close_main_window,
             list_models,
             detect_local_servers,
-            ensure_local_ai_services,
             send_chat,
             set_agent_working,
             get_mouse_overlay_state,
