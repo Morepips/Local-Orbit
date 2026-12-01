@@ -5,11 +5,18 @@ on:
       - "v*"
 permissions:
   contents: write
+concurrency:
+  group: orbit-release
+  cancel-in-progress: false
 jobs:
   release:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check release version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/release.ps1 -Preflight
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install cargo-audit --locked
       - run: cargo audit --target-os windows
@@ -23,5 +30,9 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Orbit ${{ github.ref_name }}
-          releaseDraft: false
+          releaseDraft: true
           uploadUpdaterJson: true
+      - name: Publish and retire superseded downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/release.ps1
