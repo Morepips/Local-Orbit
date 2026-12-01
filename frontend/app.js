@@ -1625,6 +1625,7 @@ if (invoke) {
   invoke('agent_home_directory').then((path) => { homeDirectory = path; }).catch(() => {});
   connectProvider();
   if (automaticUpdateChecks) window.setTimeout(() => checkForUpdate({ automatic: true }), 6000);
+  window.setInterval(() => { if (automaticUpdateChecks) checkForUpdate({ automatic: true }); }, 4 * 60 * 60 * 1000);
 }
 
 function updateReadyUi(version) {
@@ -1633,6 +1634,17 @@ function updateReadyUi(version) {
   const install = $('installUpdateButton');
   if (status) status.textContent = version ? `Version ${version} is ready to install.` : 'No update is waiting to install.';
   if (install) install.classList.toggle('hide', !version);
+  showUpdateBanner(version);
+}
+let updateBannerDismissed = null;
+function showUpdateBanner(version) {
+  if (!version || updateBannerDismissed === version) return;
+  let bar = document.getElementById('updateBanner');
+  if (!bar) { bar = document.createElement('div'); bar.id = 'updateBanner'; bar.setAttribute('role', 'status'); bar.style.cssText = 'position:fixed;top:14px;right:14px;z-index:9999;display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:12px;background:var(--panel2,#19211f);color:var(--text,#f1f5f2);border:1px solid var(--accent,#8b7cf6);box-shadow:0 10px 32px rgba(0,0,0,.35);font-size:14px'; document.body.append(bar); }
+  const label = document.createElement('span'); label.textContent = 'Orbit ' + version + ' is ready';
+  const go = document.createElement('button'); go.className = 'actionbtn compact'; go.textContent = 'Update now'; go.onclick = () => installAvailableUpdate();
+  const later = document.createElement('button'); later.className = 'actionbtn compact'; later.textContent = 'Later'; later.onclick = () => { updateBannerDismissed = version; bar.remove(); };
+  bar.replaceChildren(label, go, later);
 }
 async function installAvailableUpdate() {
   try {
