@@ -530,7 +530,7 @@ async fn list_models(endpoint: String) -> Result<Vec<String>, String> {
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("Could not reach local AI: {e:?}"))?;
+        .map_err(|e| local_ai_error(&e))?;
     if !response.status().is_success() {
         return Err(format!(
             "Model service returned HTTP {}.",
@@ -580,7 +580,7 @@ async fn send_chat_inner(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Could not reach local AI: {e:?}"))?;
+        .map_err(|e| local_ai_error(&e))?;
     if !response.status().is_success() {
         return Err(format!(
             "Model service returned HTTP {}.",
@@ -1787,7 +1787,7 @@ async fn agent_chat_inner(
     let url = api_url(&endpoint, "chat/completions")?;
     let mut body = json!({"model":model,"messages":messages,"tools":tools,"tool_choice":"auto","stream":false});
     if let Some(settings) = generation { settings.apply_to(&mut body)?; }
-    let chat_started = Instant::now(); let response = client()?.post(url).timeout(Duration::from_secs(180)).json(&body).send().await.map_err(|e| format!("Could not reach local AI: {e:?}"))?;
+    let chat_started = Instant::now(); let response = client()?.post(url).timeout(Duration::from_secs(180)).json(&body).send().await.map_err(|e| local_ai_error(&e))?;
     if !response.status().is_success() {
         let status = response.status();
         let detail = response.text().await.unwrap_or_default();
@@ -2462,4 +2462,8 @@ async fn detect_local_servers() -> Result<Vec<Value>, String> {
         found.push(json!({ "name": name, "endpoint": endpoint, "models": models }));
     }
     Ok(found)
+}
+
+fn local_ai_error(e: &reqwest::Error) -> String {
+    if e.is_connect() { "Could not reach local AI: no model is running at that address. Start your local server, or tap Connect a model.".to_string() } else { format!("Could not reach local AI: {e:?}") }
 }
