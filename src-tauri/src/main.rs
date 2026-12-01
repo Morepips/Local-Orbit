@@ -41,13 +41,13 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, MOD_SHIFT, VK_ESCAPE},
     UI::{
         Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+            CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
             IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, TreeScope_Children,
-            TreeScope_Descendants, UIA_InvokePatternId, UIA_SelectionItemPatternId,
+            TreeScope_Descendants, UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_SelectionItemPatternId,
             UIA_TogglePatternId,
         },
         Shell::ShellExecuteW,
-        WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE},
+        WindowsAndMessaging::{GetAncestor, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, SW_RESTORE},
         WindowsAndMessaging::{
             GetCursorPos, PeekMessageW, SetCursorPos, MSG, PM_REMOVE, SW_SHOWNORMAL, WM_HOTKEY,
         },
@@ -979,8 +979,7 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
     drop(latest);
     require_computer_control(state)?;
     #[cfg(windows)]
-    unsafe { SetCursorPos(x, y) }
-        .map_err(|e| format!("Windows could not move the mouse to that display pixel: {e}"))?;
+    move_visible_cursor(state, x, y)?;
     #[cfg(not(windows))]
     enigo
         .move_mouse(x, y, Coordinate::Abs)
@@ -1034,6 +1033,37 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
             "Moved mouse to display pixel ({x}, {y}) from screenshot {capture_id}."
         ))
     }
+}
+
+#[cfg(windows)]
+fn move_visible_cursor(state: &AgentState, x: i32, y: i32) -> Result<(), String> {
+    let mut start = POINT::default();
+    unsafe { GetCursorPos(&mut start) }.map_err(|e| format!("Could not read the mouse position: {e}"))?;
+    let mut previous = (start.x, start.y);
+    if previous == (x, y) {
+        return Ok(());
+    }
+    const STEPS: i64 = 8;
+    for step in 1..=STEPS {
+        require_computer_control(state)?;
+        let mut cursor = POINT::default();
+        unsafe { GetCursorPos(&mut cursor) }.map_err(|e| format!("Could not read the mouse position: {e}"))?;
+        if (cursor.x, cursor.y) != previous {
+            return Err("The pointer moved during this action. Check the desktop before retrying.".into());
+        }
+        let interpolate = |from: i32, to: i32| {
+            (i64::from(from) + (i64::from(to) - i64::from(from)) * step / STEPS) as i32
+        };
+        unsafe { SetCursorPos(interpolate(start.x, x), interpolate(start.y, y)) }
+            .map_err(|e| format!("Windows could not move the mouse: {e}"))?;
+        // Windows can clamp intermediate points that land between displays.
+        unsafe { GetCursorPos(&mut cursor) }.map_err(|e| format!("Could not read the mouse position: {e}"))?;
+        previous = (cursor.x, cursor.y);
+        if step < STEPS {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+    }
+    Ok(())
 }
 
 fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState) -> Result<String, String> {
@@ -1217,8 +1247,13 @@ fn focus_desktop_window(window_filter: &str, state: &AgentState) -> Result<Strin
             }
             require_computer_control(state)?;
             if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
-            if !SetForegroundWindow(hwnd).as_bool() {
-                return Err(format!("Windows would not bring '{title}' to the front."));
+            if GetForegroundWindow() != hwnd {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if GetForegroundWindow() != hwnd {
+                return Err(format!(
+                    "Windows did not bring '{title}' to the front. The window is already open. Inspect its accessible controls and invoke a named control if available. For mouse coordinates or keyboard input, ask the user to bring the target window forward."
+                ));
             }
             return Ok(format!("Focused '{title}' using native Windows controls."));
         }
@@ -1367,7 +1402,7 @@ fn click_accessible_element(
         let windows = root
             .FindAll(TreeScope_Children, &condition)
             .map_err(|e| format!("Could not list desktop windows: {e}"))?;
-        let mut matches: Vec<(IUIAutomationElement, String, String, String)> = Vec::new();
+        let mut matches = Vec::new();
         for window_index in 0..windows.Length().unwrap_or(0).min(40) {
             let Ok(window) = windows.GetElement(window_index) else {
                 continue;
@@ -1424,7 +1459,7 @@ fn click_accessible_element(
                             )
                         })
                         .unwrap_or_else(|| "unknown bounds".into());
-                    matches.push((element, title.clone(), role, bounds));
+                    matches.push((element, title.clone(), role, bounds, window.CurrentNativeWindowHandle().ok()));
                 }
             }
         }
@@ -1443,7 +1478,7 @@ fn click_accessible_element(
                     .iter()
                     .take(8)
                     .enumerate()
-                    .map(|(index, (_, window, role, bounds))| {
+                    .map(|(index, (_, window, role, bounds, _))| {
                         format!("match_index={index}: {role} in '{window}' at {bounds}")
                     })
                     .collect::<Vec<_>>()
@@ -1454,7 +1489,7 @@ fn click_accessible_element(
             }
         }
         let selected_index = requested_match_index.unwrap_or(0);
-        let (element, window, role, _) = matches
+        let (element, window, role, _, hwnd) = matches
             .into_iter()
             .nth(selected_index)
             .ok_or_else(|| format!("match_index {selected_index} is out of range."))?;
@@ -1463,6 +1498,24 @@ fn click_accessible_element(
                 return Err(format!(
                     "Selected control is a {role}, not a {control_type}."
                 ));
+            }
+        }
+        require_computer_control(state)?;
+        if !focus_only {
+            if let Some(hwnd) = hwnd.filter(|handle| !handle.0.is_null()) {
+                if GetForegroundWindow() != hwnd {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                if GetForegroundWindow() == hwnd {
+                    if let Ok(rect) = element.CurrentBoundingRectangle() {
+                        let point = POINT { x: rect.left.midpoint(rect.right), y: rect.top.midpoint(rect.bottom) };
+                        if rect.right > rect.left && rect.bottom > rect.top
+                            && GetAncestor(WindowFromPoint(point), GA_ROOT) == hwnd
+                        {
+                            move_visible_cursor(state, point.x, point.y)?;
+                        }
+                    }
+                }
             }
         }
         require_computer_control(state)?;
@@ -1484,6 +1537,16 @@ fn click_accessible_element(
             pattern
                 .Toggle()
                 .map_err(|e| format!("Windows could not toggle '{requested_name}': {e}"))?;
+        } else if let Ok(pattern) = element
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        {
+            let expansion = pattern.CurrentExpandCollapseState()
+                .map_err(|e| format!("Windows could not read the state of '{requested_name}': {e}"))?;
+            if expansion == ExpandCollapseState_Collapsed {
+                pattern.Expand()
+                    .map_err(|e| format!("Windows could not expand '{requested_name}': {e}"))?;
+            }
+            return Ok(format!("Opened {role} '{requested_name}' in '{window}'. Inspect the revealed controls."));
         } else if focus_only {
             element
                 .SetFocus()
