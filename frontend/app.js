@@ -579,7 +579,13 @@ function openSettings(tab = 'appearance') {
   settingsTab = tab;
   $('drawer').classList.add('open'); $('drawer').setAttribute('aria-hidden', 'false');
   $('settingsSearch').value = ''; $('settingsSearchStatus').textContent = ''; $('settingsSearchEmpty').classList.add('hide');
-  document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === tab));
+  document.querySelectorAll('.tab').forEach((el) => {
+    const active = el.dataset.tab === tab;
+    el.classList.toggle('active', active);
+    if (active) el.setAttribute('aria-current', 'true');
+    else el.removeAttribute('aria-current');
+  });
+  document.querySelector('.settings-content').scrollTop = 0;
   document.querySelectorAll('.tab').forEach((el) => el.classList.remove('search-match', 'search-empty'));
   document.querySelectorAll('.pane').forEach((el) => el.classList.add('hide'));
   document.querySelectorAll('.pane .setting').forEach((el) => el.classList.remove('search-hidden'));
