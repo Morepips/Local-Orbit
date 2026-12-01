@@ -12,8 +12,8 @@ set "BUILD_EXIT=%ERRORLEVEL%"
 popd
 
 if not "%BUILD_EXIT%"=="0" (
-  echo Local Orbit build failed with exit code %BUILD_EXIT%.
-  echo Close any Local Orbit Dev window before rebuilding.
+  echo Orbit build failed with exit code %BUILD_EXIT%.
+  echo Close any Orbit Dev window before rebuilding.
   pause
   exit /b %BUILD_EXIT%
 )
@@ -26,7 +26,7 @@ if not exist "%APP_PATH%" (
 
 powershell.exe -NoProfile -Command "Start-Process -FilePath '%APP_PATH%' -WorkingDirectory '%BUILD_DIR%\release' -ErrorAction Stop"
 if errorlevel 1 (
-  echo Local Orbit Dev could not be launched.
+  echo Orbit Dev could not be launched.
   pause
   exit /b 1
 )
