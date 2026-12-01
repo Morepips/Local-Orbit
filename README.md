@@ -1,8 +1,10 @@
-# Local Orbit
+# Orbit
+
+**Stay in local orbit.**
 
 A local-first desktop AI app for Windows, built with Rust and Tauri. It talks to a model running on your own machine, and it can optionally work as an agent that reads files, runs terminal commands, and uses the mouse and keyboard.
 
-![Local Orbit](docs/screenshot.png)
+![Orbit](docs/screenshot.png)
 
 ## Status
 
@@ -29,6 +31,8 @@ The agent can run commands with your Windows account's full permissions and cont
 Download the latest installer from [Releases](https://github.com/Morepips/Local-Orbit/releases). Windows may show a SmartScreen warning because the installer is not code-signed with a Windows certificate. Windows only for now.
 
 You also need a local model server that exposes an OpenAI-compatible `/v1` endpoint. In **Settings → Local AI**, choose an Ollama, LM Studio, or llama.cpp preset, or enter a custom local endpoint, then connect.
+
+Windows may list an older Local Orbit installation separately from Orbit. Keep app data if you uninstall the older entry so Orbit retains your chats and settings.
 
 ## Build from source
 
@@ -59,7 +63,7 @@ To release, bump the version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.js
 
 ## Notes
 
-Local Orbit can ask the Spotify desktop app to play a song by controlling its window. It does not download, copy, or stream music and does not use Spotify's servers or API. Spotify is a trademark of Spotify AB, and this project is not affiliated with it. Please follow Spotify's terms of service.
+Orbit can ask the Spotify desktop app to play a song by controlling its window. It does not download, copy, or stream music and does not use Spotify's servers or API. Spotify is a trademark of Spotify AB, and this project is not affiliated with it. Please follow Spotify's terms of service.
 
 ## License
 

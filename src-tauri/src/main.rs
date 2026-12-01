@@ -63,7 +63,7 @@ fn set_orbit_window_icon(window: &tauri::WebviewWindow) -> Result<(), String> {
     let icon = tauri::image::Image::new(include_bytes!("../icons/window-icon.rgba"), 128, 128);
     window
         .set_icon(icon)
-        .map_err(|error| format!("Could not set the Local Orbit window icon: {error}"))
+        .map_err(|error| format!("Could not set the Orbit window icon: {error}"))
 }
 
 fn local_ai_children() -> &'static Mutex<Vec<Child>> {
@@ -1819,7 +1819,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"focus_app","description":"Bring an app window to the front by process or window name, for example Spotify, Brave, Settings. Call before acting in another app.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"required":["app"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_elements","description":"List up to 40 named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Local Orbit looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Orbit looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_files","description":"List the files and folders immediately inside a path. Relative paths start from the user's home directory; absolute paths can point anywhere the user account can access.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file (maximum 512 KB). Relative paths start from the user's home directory. Ask for only files needed for the task.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
@@ -1830,7 +1830,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"move_mouse","description":"Move the mouse to preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_mouse","description":"Click at preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"]}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"scroll_mouse","description":"Scroll the active display vertically. Amount is wheel steps from -12 to 12. Desktop control must be enabled.","parameters":{"type":"object","properties":{"amount":{"type":"integer"}},"required":["amount"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"type_text","description":"Type text into the focused control. To avoid a separate click, provide target_name, window_title (app name or distinctive title substring), and control_type; Local Orbit focuses that named control before typing. Set clear_first=true to replace its existing contents. Desktop control must be enabled.","parameters":{"type":"object","properties":{"text":{"type":"string","maxLength":1000},"target_name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0},"clear_first":{"type":"boolean"}},"required":["text"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"type_text","description":"Type text into the focused control. To avoid a separate click, provide target_name, window_title (app name or distinctive title substring), and control_type; Orbit focuses that named control before typing. Set clear_first=true to replace its existing contents. Desktop control must be enabled.","parameters":{"type":"object","properties":{"text":{"type":"string","maxLength":1000},"target_name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0},"clear_first":{"type":"boolean"}},"required":["text"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"press_key","description":"Press one supported desktop key: enter, tab, escape, backspace, delete, space, left, right, up, down, home, or end. Confirm focus from a recent UI Automation result or screenshot; do not capture again if focus is already known. Desktop control must be enabled.","parameters":{"type":"object","properties":{"key":{"type":"string","enum":["enter","tab","escape","backspace","delete","space","left","right","up","down","home","end"]}},"required":["key"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"hotkey","description":"Press a short keyboard combination such as [\"ctrl\",\"l\"] or [\"ctrl\",\"a\"]. Confirm focus from a recent UI Automation result or screenshot; do not inspect again if focus is already known. Supported keys are ctrl, shift, alt, win, letters a-z, digits 0-9, enter, tab, escape, backspace, delete, space, arrows, home, end, and f1-f12. Desktop control must be enabled.","parameters":{"type":"object","properties":{"keys":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}},"required":["keys"],"additionalProperties":false}}}),
     ]
@@ -1936,7 +1936,7 @@ async fn agent_chat_inner(
         ]
         .contains(&call.function.name.as_str())
         {
-            return Err("The model requested a tool Local Orbit does not provide.".into());
+            return Err("The model requested a tool Orbit does not provide.".into());
         }
         serde_json::from_str::<Value>(&call.function.arguments)
             .map_err(|_| "The model returned invalid tool arguments.".to_string())?;
@@ -2326,14 +2326,14 @@ fn new_main_window(app: AppHandle) -> Result<(), String> {
         NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed)
     );
     let window = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
-        .title("Local Orbit")
+        .title("Orbit")
         .inner_size(1320.0, 860.0)
         .min_inner_size(540.0, 460.0)
         .resizable(true)
         .decorations(false)
         .transparent(true)
         .build()
-        .map_err(|error| format!("Could not open a new Local Orbit window: {error}"))?;
+        .map_err(|error| format!("Could not open a new Orbit window: {error}"))?;
     set_orbit_window_icon(&window)
 }
 
@@ -2388,7 +2388,7 @@ pub fn run() {
                 "mouse-activity-overlay",
                 WebviewUrl::App("mouse-overlay.html".into()),
             )
-            .title("Local Orbit mouse activity")
+            .title("Orbit mouse activity")
             .inner_size(800.0, 600.0)
             .decorations(false)
             .transparent(true)
@@ -2434,7 +2434,7 @@ pub fn run() {
             execute_agent_tool
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Local Orbit");
+        .expect("error while running Orbit");
 }
 
 fn main() {

@@ -22,6 +22,6 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: Local Orbit ${{ github.ref_name }}
+          releaseName: Orbit ${{ github.ref_name }}
           releaseDraft: false
           uploadUpdaterJson: true

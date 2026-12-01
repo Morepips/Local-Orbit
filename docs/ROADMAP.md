@@ -1,6 +1,6 @@
 # Roadmap
 
-Local Orbit is an early open-source desktop assistant. Planned work is subject to change.
+Orbit is an early open-source desktop assistant. Planned work is subject to change.
 
 ## Next
 

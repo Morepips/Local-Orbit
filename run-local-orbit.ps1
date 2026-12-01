@@ -9,7 +9,7 @@ Push-Location $tauriRoot
 try {
     cargo tauri build --no-bundle --config tauri.dev.conf.json -- --target-dir $buildDir
     if ($LASTEXITCODE -ne 0) {
-        throw "Local Orbit build failed with exit code $LASTEXITCODE."
+        throw "Orbit build failed with exit code $LASTEXITCODE."
     }
 }
 finally {
@@ -17,7 +17,7 @@ finally {
 }
 
 if (-not (Test-Path -LiteralPath $appPath -PathType Leaf)) {
-    throw "Build succeeded but the Local Orbit executable was not found at $appPath."
+    throw "Build succeeded but the Orbit executable was not found at $appPath."
 }
 
 Start-Process -FilePath $appPath -WorkingDirectory (Split-Path -Parent $appPath)
