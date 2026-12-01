@@ -2,6 +2,8 @@
 
 Local Orbit is an open-source, local-first AI desktop workspace. It connects to a local OpenAI-compatible model service through a Rust desktop backend.
 
+![Local Orbit](docs/screenshot.png)
+
 ## Current milestone
 
 - Ten distinct appearance presets, including light and dark Liquid Glass styles. Theme, font, text size, bubble color, and glass controls persist on this device.
