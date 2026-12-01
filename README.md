@@ -59,7 +59,7 @@ More detail is in [docs/SECURITY.md](docs/SECURITY.md). Plans are in [docs/ROADM
 
 `main` is the stable branch. Work on a feature branch and open a pull request.
 
-To release, bump the version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.lock`, then push a matching tag such as `v0.1.2`. GitHub Actions audits dependencies, builds the installers, and signs Tauri updater artifacts. Windows publisher trust requires separate Authenticode signing of the app and installer. Keep signing keys out of the repository. [Microsoft's Windows code signing guidance](https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options)
+To release, bump the version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.lock`, then push a matching tag such as `v0.1.3`. GitHub Actions publishes the verified signed updater and installers before moving older stable releases to drafts. The public download page shows the latest stable release. Windows publisher trust requires separate Authenticode signing of the app and installer. Keep signing keys out of the repository. [Microsoft's Windows code signing guidance](https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options)
 
 ## Notes
 
