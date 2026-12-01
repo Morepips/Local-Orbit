@@ -3,7 +3,7 @@
   "productName": "Local Orbit",
   "version": "0.1.1",
   "identifier": "dev.localorbit.desktop",
-  "plugins": { "updater": { "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAwNDM4OEI0ODk2RDIxRTEKUldUaElXMkp0SWhEQUpUaUw2d2IyVGJ6dkFxOHExVlByU0VvaXpqaUY3TE1Vc2daQVRETVIydysK", "endpoints": ["https://github.com/Morepips/local-orbit/releases/latest/download/latest.json"] } },
+  "plugins": { "updater": { "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE3MDI2QzMxRUM0MUMwODUKUldTRndFSHNNV3dDcDBBdHZoQW9LZ2NlRFVuc3hVaklIb3RvOXhWTkhrb1AzUStqSjBnUk4zT0UK", "endpoints": ["https://github.com/Morepips/local-orbit/releases/latest/download/latest.json"] } },
   "build": {
     "frontendDist": "../frontend"
   },
