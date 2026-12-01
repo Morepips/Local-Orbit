@@ -462,7 +462,7 @@ function bubbleTextColor(hex) {
   const channels = String(hex).slice(1).match(/.{2}/g)?.map((part) => parseInt(part, 16) / 255) || [];
   if (channels.length !== 3 || channels.some((part) => !Number.isFinite(part))) return '#f7faf8';
   const luminance = channels.map((part) => part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4);
-  return luminance[0] * 0.2126 + luminance[1] * 0.7152 + luminance[2] * 0.0722 > 0.42 ? '#14201a' : '#f7faf8';
+  return luminance[0] * 0.2126 + luminance[1] * 0.7152 + luminance[2] * 0.0722 > 0.179 ? '#000000' : '#ffffff';
 }
 function applyPrefs() {
   document.body.dataset.theme = prefs.theme;
@@ -1290,6 +1290,9 @@ function appendInlineMarkdown(parent, source) {
   if (cursor < source.length) parent.append(document.createTextNode(source.slice(cursor)));
 }
 function renderAssistantMarkdown(bubble, source) {
+  bubble.classList.remove('thinking-indicator');
+  bubble.removeAttribute('role');
+  bubble.removeAttribute('aria-label');
   const rawText = String(source ?? '');
   bubble.dataset.copyText = rawText;
   bubble.replaceChildren();

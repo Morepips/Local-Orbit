@@ -2257,7 +2257,7 @@ fn new_main_window(app: AppHandle) -> Result<(), String> {
         .min_inner_size(540.0, 460.0)
         .resizable(true)
         .decorations(false)
-        .transparent(true)
+        .background_color(tauri::window::Color(13, 16, 18, 255))
         .build()
         .map_err(|error| format!("Could not open a new Orbit window: {error}"))?;
     set_orbit_window_icon(&window)
