@@ -41,9 +41,9 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, MOD_SHIFT, VK_ESCAPE},
     UI::{
         Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationInvokePattern,
+            CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
             IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, TreeScope_Children,
-            TreeScope_Descendants, UIA_InvokePatternId, UIA_SelectionItemPatternId,
+            TreeScope_Descendants, UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_SelectionItemPatternId,
             UIA_TogglePatternId,
         },
         Shell::ShellExecuteW,
@@ -1537,6 +1537,16 @@ fn click_accessible_element(
             pattern
                 .Toggle()
                 .map_err(|e| format!("Windows could not toggle '{requested_name}': {e}"))?;
+        } else if let Ok(pattern) = element
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        {
+            let expansion = pattern.CurrentExpandCollapseState()
+                .map_err(|e| format!("Windows could not read the state of '{requested_name}': {e}"))?;
+            if expansion == ExpandCollapseState_Collapsed {
+                pattern.Expand()
+                    .map_err(|e| format!("Windows could not expand '{requested_name}': {e}"))?;
+            }
+            return Ok(format!("Opened {role} '{requested_name}' in '{window}'. Inspect the revealed controls."));
         } else if focus_only {
             element
                 .SetFocus()
