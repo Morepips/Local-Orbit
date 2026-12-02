@@ -6,6 +6,7 @@ const SETTINGS_KEY = 'local-orbit.settings.v1';
 const HISTORY_KEY = 'local-orbit.history.v1';
 const LEARNING_KEY = 'local-orbit.learning.v1';
 const ETA_KEY = 'local-orbit.eta-history.v1';
+const statisticsGuidance = 'When interpreting a statistic or pattern, check what was measured, the population and time period, the sample size or denominator, and the baseline when they matter. Use comparable measures, distinguish counts from rates and percentages from percentage-point changes, and show the calculation if it clarifies the result. Distinguish correlation from causation. Note missing context or uncertainty and avoid generalizing from a small or unrepresentative sample.';
 
 function toolErrorHint(result) {
   const text = String(result);
@@ -334,7 +335,7 @@ async function runDirectChat(placeholder, generation, lookupUnavailable = false)
   const plainMessages = messages.filter((item) => ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' && !item.tool_calls).slice(-8);
   const system = 'You are Orbit, a helpful local assistant. Answer the user’s question directly and clearly. Ask only for information you need. Do not claim to have taken an action.';
   const requestMessages = [
-    { role: 'system', content: system + (lookupUnavailable
+    { role: 'system', content: system + ' ' + statisticsGuidance + (lookupUnavailable
       ? ' Live research could not be verified. Answer any stable part of the question from general knowledge. Do not guess current rankings, statuses or scores, claim to have browsed, or invent sources. If the user requires current data, explain what remains unknown.'
       : ' Answer general questions from your own knowledge. For an undated ranking, give a reasonable illustrative ranking and state the assumptions instead of asking to use tools.') },
     ...plainMessages,
@@ -991,6 +992,8 @@ async function runAgent(placeholder, generation) {
   if (needsDesktop && !isProcessRequest) rules.push('For a GUI task, use the built-in desktop tools first. When asked to open an app, call focus_app with its exact Start menu name and launch_if_closed. For an already-open app, start with inspect_desktop using the target window title. Use the exact accessible names and window title from that inspection. For a short sequence of visible, unambiguous buttons in the same window, send ordered click_ui_element calls together with control_type Button and omit match_index for unique controls. Follow the clicks with one inspect_desktop to verify the result. Use one action at a time if a step opens a dialog or changes the target. Keep commentary short and start with a tool call. Named accessibility actions can work even when Windows denies focusing an already-open window. After a focus denial, try the target window\'s named controls without repeating focus. If mouse or keyboard input requires the target in front and it is not, ask the user to bring it forward. When accessibility does not expose the target, use capture_screen. Set text_only for reading labels or moving to explicit preview coordinates. Request the image for icons, layout, or ambiguous targets. Call click_mouse directly with coordinates from that capture when a click is needed; click_mouse already moves the pointer. Use the post-click image when supplied and stop when the requested result is confirmed. Use built-in screen capture for images, never shell scripts, temporary screenshot files, or read_file. Use a direct OS command only when the user requests it or the outcome is a system operation that does not require a GUI.');
   if (needsWebLookup) rules.push(
     'Use search_web for current public information. Keep private information out of search queries.',
+    statisticsGuidance,
+    'For consequential numbers, prioritize the original dataset, study, or methodology. Cite the source that actually supports the figure. If a snippet lacks the information needed to interpret a number reliably, say so before drawing a conclusion.',
     'Look for original records, data, or direct statements first, then independent specialists who show their evidence. Prefer those over mainstream coverage when they establish the same facts. Judge each source by its evidence, dates, and independence. A source being mainstream or alternative is not evidence for or against its claims.',
     'Check when the reported event happened. For material disputed claims, look for independent corroboration rather than multiple sites repeating one source. Notice repeated wording, shared citations, and clusters of outlets citing the same original source. Count shared reporting as one line of evidence. Describe observable patterns without inferring coordination or intent from repetition alone. Explain meaningful disagreements and distinguish established facts, source claims, and your own inference or recommendation.',
     'Give a brief answer with direct links to results that support the findings. Search snippets are limited evidence. Never claim to have read the full pages or cite a link you did not receive from search. If results do not establish a claim, say what remains uncertain.'
