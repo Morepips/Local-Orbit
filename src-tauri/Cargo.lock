@@ -875,6 +875,7 @@ dependencies = [
  "cssparser 0.38.0",
  "foldhash",
  "html5ever 0.40.1",
+ "memchr",
  "precomputed-hash",
  "selectors 0.41.0",
  "tendril",
@@ -2356,9 +2357,10 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "local-orbit"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
+ "dom_query 0.29.0",
  "enigo",
  "reqwest 0.12.28",
  "serde",

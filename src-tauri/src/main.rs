@@ -1772,9 +1772,101 @@ fn open_youtube_search(_song_title: &str, _state: &AgentState) -> Result<String,
     Err("Opening a default browser for YouTube is only supported on Windows.".into())
 }
 
+fn search_public_web(query: &str, state: &AgentState) -> Result<String, String> {
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
+        return Err("Provide a public search query of 1–200 characters.".into());
+    }
+    let mut url = Url::parse("https://html.duckduckgo.com/html/")
+        .map_err(|e| format!("Invalid web search endpoint: {e}"))?;
+    url.query_pairs_mut().append_pair("q", query);
+    state.require_running_turn()?;
+    let body = tauri::async_runtime::block_on(async {
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|_| "Could not initialize web search.")?;
+        let response = http.get(url).send().await
+            .map_err(|_| "Web search could not reach DuckDuckGo.")?;
+        if response.status() == reqwest::StatusCode::ACCEPTED || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err("DuckDuckGo temporarily blocked the automated lookup. No other search provider was contacted.".into());
+        }
+        let mut response = response.error_for_status()
+            .map_err(|_| "DuckDuckGo returned a web search error.")?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "Web search was interrupted.")? {
+            state.require_running_turn()?;
+            if body.len() + chunk.len() > 256 * 1024 {
+                return Err("Web search returned too much data.".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<_, String>(body)
+    })?;
+    state.require_running_turn()?;
+    parse_search_results(&body)
+}
+
+fn parse_search_results(body: &[u8]) -> Result<String, String> {
+    let html = String::from_utf8_lossy(body);
+    let page = dom_query::Document::from(html.as_ref());
+    if !page.select("#challenge-form, .anomaly-modal").is_empty() {
+        return Err("DuckDuckGo challenged the automated lookup. No other search provider was contacted.".into());
+    }
+    let search_origin = Url::parse("https://html.duckduckgo.com/")
+        .expect("fixed DuckDuckGo origin");
+    let results: Vec<_> = page.select(".result").iter().filter_map(|item| {
+        if !item.select(".result__badge--ad, .badge--ad").is_empty() {
+            return None;
+        }
+        let anchor = item.select("a.result__a").first();
+        let href = anchor.attr("href")?;
+        let mut link = search_origin.join(&href).ok()?;
+        if matches!(link.host_str(), Some("duckduckgo.com" | "html.duckduckgo.com")) && link.path() == "/l/" {
+            let direct = link.query_pairs().find(|(key, _)| key == "uddg")?.1.into_owned();
+            link = Url::parse(&direct).ok()?;
+        }
+        if !matches!(link.scheme(), "http" | "https") || link.host().is_none() ||
+            !link.username().is_empty() || link.password().is_some() {
+            return None;
+        }
+        let title: String = anchor.text().trim().chars().take(180).collect();
+        if title.is_empty() {
+            return None;
+        }
+        let description: String = item.select(".result__snippet").first().text()
+            .trim().chars().take(550).collect();
+        Some(json!({ "title": title, "link": link.as_str(), "description": description }))
+    }).take(6).collect();
+    if results.is_empty() {
+        return Err("DuckDuckGo returned no readable public results.".into());
+    }
+    Ok(json!({ "provider": "DuckDuckGo", "evidence": "Search snippets only", "results": results }).to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn web_search_keeps_direct_links_and_handles_challenges() {
+    let html = br#"<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Freport&amp;rut=tracking">A &amp; B</a>
+        <div class="result__snippet">Report &lt; 1 day old.</div></div>
+        <div class="result"><a class="result__a" href="javascript:alert(1)">Unsafe</a></div>
+        <div class="result"><a class="result__a" href="https://user:secret@example.org/">Credentials</a></div>
+        <div class="result"><span class="badge--ad"></span><a class="result__a" href="https://example.org/ad">Ad</a></div>"#;
+    let result: Value = serde_json::from_str(&parse_search_results(html).unwrap()).unwrap();
+    let items = result["results"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["title"], "A & B");
+    assert_eq!(items[0]["description"], "Report < 1 day old.");
+    assert_eq!(items[0]["link"], "https://example.org/report");
+    assert!(parse_search_results(b"<form id='challenge-form'></form>").unwrap_err().contains("challenged"));
+    assert!(parse_search_results(b"<html></html>").is_err());
+}
+
 fn tool_definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{"name":"click_element","description":"FASTEST way to activate one exact, visible, enabled control by its accessible name using native Windows UI Automation. No screenshot or mouse coordinates needed. If the name is ambiguous, use inspect_desktop then click_ui_element with the exact window, control type, and match index. If the control has no safe accessibility action, use a fresh screenshot and click_mouse.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"app":{"type":"string","maxLength":80}},"required":["name"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"search_web","description":"Search public web results without opening a browser. Sends only the supplied public query to DuckDuckGo and returns snippets and links. Do not include private information.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"focus_app","description":"Focus an open app by window title. For a request to open an app, pass its exact Start menu name and set launch_if_closed. Inspect the new window after a launch request.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80},"launch_if_closed":{"type":"boolean"}},"required":["app"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_elements","description":"List up to 40 named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
@@ -2215,6 +2307,7 @@ if ($exact.Count -eq 1) {{
             }
             Ok(format!("Focused '{name}'."))
         }
+        "search_web" => search_public_web(args.get("query").and_then(Value::as_str).ok_or("A public search query is required.")?, state),
         "list_elements" => { let a = args.get("app").and_then(Value::as_str).unwrap_or(""); inspect_desktop_ui(Some(a)) }
         "open_spotify" => { let q = args.get("query").and_then(Value::as_str).ok_or("A song and artist query is required.")?; let q = q.replace('+', " "); let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{:02X}", b) }).collect(); std::process::Command::new("explorer").arg(format!("spotify:search:{}", enc)).spawn().map_err(|e| format!("Could not open Spotify: {}", e))?; std::thread::sleep(std::time::Duration::from_millis(2500)); require_computer_control(state)?; { let _ = run_uia("focus", "", "Spotify"); require_computer_control(state)?; match run_uia("spotify_play", &q, "Spotify") { Ok(r) if r.starts_with("OK") => Ok(format!("Spotify confirmed: {}. Reply with one short line saying what is playing. Do not click or screenshot anything.", r)), Ok(r) => Ok(format!("Spotify status: {}. Do NOT click or take screenshots in Spotify. Tell the user exactly what is playing and that it may not be the requested song.", r)), Err(e) => Ok(format!("Spotify check failed ({}). Do NOT click or take screenshots in Spotify. Tell the user the search was opened.", e)) } } } "open_youtube" => {
             let song_title = args
