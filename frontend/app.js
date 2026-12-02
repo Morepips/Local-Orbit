@@ -269,18 +269,26 @@ function canContinueGroundedDesktopBatch(calls, nextIndex, previousSucceeded) {
     return previous.name === 'click_ui_element' && next.name === 'type_text' && typeof previousArgs.name === 'string';
   } catch { return false; }
 }
+function isGeneralFantasyRanking(text) {
+  return /\bfantasy\b/i.test(text)
+    && /\b(?:top\s+(?:\d+|ten)|rank(?:ing|ings)?|best\s+(?:players|picks))\b/i.test(text)
+    && !/^(?:please\s+)?(?:open|save|export|send|post|write|update|change|edit|create a file)\b/i.test(text)
+    && !/\b(?:current(?:ly)?|latest|live|updated?|today|tonight|this (?:week|season|year)|right now|week\s+\d+|injur\w*|waivers?|matchups?|projections?|20\d{2})\b/i.test(text);
+}
 function requestNeedsWebLookup(text) {
   if (/\b(?:do not|don't|without)\s+(?:browse|search(?:ing)? (?:the )?web|use(?:ing)? (?:the )?(?:web|internet|browser))\b/i.test(text)) return false;
   if (/\b(?:browse|search|look up)\s+(?:on\s+)?(?:the\s+)?(?:web|internet|online)\b/i.test(text)) return true;
   if (/\b(?:weather forecast|live scores?|breaking news|exchange rates?|stock price|injury reports?)\b/i.test(text)
       || /\b(?:today|tonight|latest|this week|right now)\b/i.test(text)
         && /\b(?:weather|headlines|scores?|standings|schedule|market|news|forecast)\b/i.test(text)) return true;
+  if (isGeneralFantasyRanking(text)) return false;
   const fantasy = /\bfantasy\s+(?:football|baseball|basketball|hockey|sports|league|lineup|roster)\b/i.test(text);
-  return fantasy && /\b(?:start|sit|trade|waivers?|pick(?:up)?|drop|rankings?|projections?|injur\w*|matchups?|lineup|roster|week|today|tonight|latest|advice)\b/i.test(text);
+  return fantasy && /\b(?:start|sit|trade|waivers?|pick(?:up)?|drop|rankings?|projections?|injur\w*|matchups?|lineup|roster|week|season|today|tonight|latest|advice|current(?:ly)?|20\d{2})\b/i.test(text);
 }
 function shouldUseAgentTools(requestText) {
   const text = String(requestText || '').trim();
   if (isProcessListRequest(text) || requestNeedsWebLookup(text)) return true;
+  if (isGeneralFantasyRanking(text)) return false;
   if (!text) return false;
   if (/^(?:(?:hey|hi|hello|yo|thanks|thank you|good morning|good evening|what's up|how are you)(?:[,!. ]+(?:orbit|there|again))?)[!?.\s]*$/i.test(text)) return false;
   const conversationalLead = /^(?:what|why|when|where|who|which|how|is|are|am|do|does|did|can|could|would|should|tell me|explain|describe|compare|recommend|help me understand)\b/i.test(text);
@@ -322,16 +330,20 @@ function pauseForUncertainDesktopAction(placeholder, error) {
   $('activityStatus').classList.remove('working'); $('activityStatus').textContent = 'Paused · check desktop';
   addActivity(note); messages.push({ role: 'assistant', content: note }); saveCurrentChat();
 }
-async function runDirectChat(placeholder, generation) {
+async function runDirectChat(placeholder, generation, lookupUnavailable = false) {
   const plainMessages = messages.filter((item) => ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' && !item.tool_calls).slice(-8);
+  const system = 'You are Orbit, a helpful local assistant. Answer the user’s question directly and clearly. Ask only for information you need. Do not claim to have taken an action.';
   const requestMessages = [
-    { role: 'system', content: 'You are Orbit, a helpful local assistant. Answer the user’s question directly and clearly. Ask only for information you need. Do not claim to have taken an action.' },
+    { role: 'system', content: system + (lookupUnavailable
+      ? ' Live research could not be verified. Answer any stable part of the question from general knowledge. Do not guess current rankings, statuses or scores, claim to have browsed, or invent sources. If the user requires current data, explain what remains unknown.'
+      : ' Answer general questions from your own knowledge. For an undated ranking, give a reasonable illustrative ranking and state the assumptions instead of asking to use tools.') },
     ...plainMessages,
   ];
   const reply = await invoke('send_chat', { endpoint, model: selectedModel, messages: requestMessages, generation: currentGenerationPayload(), turnId: generation });
   if (generation !== conversationGeneration) return;
   recordTurnStats(reply.stats, reply.content);
-  const content = reply.content || 'The model returned no final message.';
+  const answer = reply.content || 'The model returned no final message.';
+  const content = lookupUnavailable ? 'I couldn’t verify live sources for this request.\n\n' + answer : answer;
   placeholder.classList.remove('thinking');
   setAssistantText(placeholder.querySelector('.bubble'), content);
   messages.push({ role: 'assistant', content });
@@ -1022,6 +1034,7 @@ async function runAgent(placeholder, generation) {
         continue;
       }
       if (!hasToolActivity && /tool.?call|function.?call|unsupported.*tool|tools.*not supported/i.test(detail)) {
+        if (needsWebLookup) return runDirectChat(placeholder, generation, true);
         const content = 'This model or endpoint rejected tool calling. Choose a tool-capable model for desktop and terminal work.';
         placeholder.classList.remove('thinking');
         setAssistantText(placeholder.querySelector('.bubble'), content);
@@ -1035,6 +1048,7 @@ async function runAgent(placeholder, generation) {
     recordTurnStats(response.stats, response.content);
     const noProgress = (roundsWithoutProgress >= 3 || rounds >= 18) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
+      if (needsWebLookup && !hasToolActivity) return runDirectChat(placeholder, generation, true);
       const unsupportedClaim = !hasToolActivity && /\b(opened|played|playing|deleted|created|started|clicked|wrote|removed|launched|done)\b/i.test(response.content || '');
       if (unsupportedClaim && !groundingRetried) {
         groundingRetried = true;
