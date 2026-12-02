@@ -422,7 +422,15 @@ function saveCurrentChat() {
   if (incognitoChat || !saveHistory || !currentChatId || !messages.some((item) => item.role === 'user')) return;
   const firstUserMessage = messages.find((item) => item.role === 'user')?.content;
   const title = (typeof firstUserMessage === 'string' ? firstUserMessage : 'New conversation').replace(/\s+/g, ' ').trim().slice(0, 52) || 'New conversation';
+  const searchCallIds = new Set(messages.flatMap((item) =>
+    (item.tool_calls || []).filter((call) => call.function?.name === 'search_web').map((call) => call.id)));
   const safeMessages = JSON.parse(JSON.stringify(messages)).map((item) => {
+    for (const call of item.tool_calls || []) {
+      if (searchCallIds.has(call.id)) call.function.arguments = '{}';
+    }
+    if (item.role === 'tool' && searchCallIds.has(item.tool_call_id)) {
+      item.content = '[Background search results omitted from saved history]';
+    }
     if (Array.isArray(item.content)) item.content = [{ type: 'text', text: '[Screen capture and OCR omitted from saved history]' }];
     return item;
   });
@@ -687,7 +695,7 @@ function toolTitle(call) {
     ? 'Runs as your Windows account. The command can access other files and the network. Inspect the exact command.'
     : name === 'write_file'
       ? 'This changes the path shown above. Review the complete contents before allowing.'
-      : name === 'search_web' ? 'Sends this search query to Bing. Results are returned in Orbit.'
+      : name === 'search_web' ? 'Sends this query to DuckDuckGo. Orbit does not save the raw query or results in chat history.'
       : name === 'open_youtube' ? 'Opens YouTube search in your system default browser.'
       : name === 'focus_app' ? 'Focuses the named window or opens an exact Start menu match when requested.'
       : name === 'inspect_desktop' ? 'Reads accessible control names and window titles from the desktop.'
