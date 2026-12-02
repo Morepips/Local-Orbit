@@ -989,7 +989,12 @@ async function runAgent(placeholder, generation) {
   ];
   if (isProcessRequest) rules.push('The user asks about processes or apps running on this computer. Use a read-only command appropriate to the current operating system and report only useful results.');
   if (needsDesktop && !isProcessRequest) rules.push('For a GUI task, use the built-in desktop tools first. When asked to open an app, call focus_app with its exact Start menu name and launch_if_closed. For an already-open app, start with inspect_desktop using the target window title. Use the exact accessible names and window title from that inspection. For a short sequence of visible, unambiguous buttons in the same window, send ordered click_ui_element calls together with control_type Button and omit match_index for unique controls. Follow the clicks with one inspect_desktop to verify the result. Use one action at a time if a step opens a dialog or changes the target. Keep commentary short and start with a tool call. Named accessibility actions can work even when Windows denies focusing an already-open window. After a focus denial, try the target window\'s named controls without repeating focus. If mouse or keyboard input requires the target in front and it is not, ask the user to bring it forward. When accessibility does not expose the target, use capture_screen. Set text_only for reading labels or moving to explicit preview coordinates. Request the image for icons, layout, or ambiguous targets. Call click_mouse directly with coordinates from that capture when a click is needed; click_mouse already moves the pointer. Use the post-click image when supplied and stop when the requested result is confirmed. Use built-in screen capture for images, never shell scripts, temporary screenshot files, or read_file. Use a direct OS command only when the user requests it or the outcome is a system operation that does not require a GUI.');
-  if (needsWebLookup) rules.push('Use search_web for current public information. Give a brief answer with links supporting the findings. Its results are search snippets, so never claim you read the full pages. For fantasy advice, say which current facts support your recommendation and flag anything you could not verify. Keep private information out of search queries. If search fails, report what could not be verified.');
+  if (needsWebLookup) rules.push(
+    'Use search_web for current public information. Keep private information out of search queries.',
+    'Look for original records, data, or direct statements first, then independent specialists who show their evidence. Prefer those over mainstream coverage when they establish the same facts. Judge each source by its evidence, dates, and independence. A source being mainstream or alternative is not evidence for or against its claims.',
+    'Check when the reported event happened. For material disputed claims, look for independent corroboration rather than multiple sites repeating one source. Notice repeated wording, shared citations, and clusters of outlets citing the same original source. Count shared reporting as one line of evidence. Describe observable patterns without inferring coordination or intent from repetition alone. Explain meaningful disagreements and distinguish established facts, source claims, and your own inference or recommendation.',
+    'Give a brief answer with direct links to results that support the findings. Search snippets are limited evidence. Never claim to have read the full pages or cite a link you did not receive from search. If results do not establish a claim, say what remains uncertain.'
+  );
   if (isMusicRequest) rules.push('For music, use only the service the user names. Use open_youtube only when they ask to play or watch on YouTube, and open_spotify only when they ask for Spotify. Follow the tool result exactly; never claim playback unless confirmed. Do not inspect or click Spotify after open_spotify.');
   rules.push("For any question about this computer (installed software, driver or app versions, hardware, files, processes), never tell the user to run a command. Call run_terminal yourself and answer from its output. The shell is Windows PowerShell 5.1.");
   if (!needsDesktop && !needsWebLookup && /\b(?:today|current|currently|latest|right now|weather|news|price|score|stock|exchange rate)\b/i.test(currentRequest)) rules.push('For current facts or weather, fetch a current result with run_terminal and answer from it. If you cannot verify it, say so.');
@@ -998,6 +1003,7 @@ async function runAgent(placeholder, generation) {
   else messages[0].content = agentInstructions;
   const turnStart = messages.length - 1;
   let hasToolActivity = false;
+  let hasSearchResults = false;
   let groundingRetried = false;
   let retryMessage = '';
   let roundsWithoutProgress = 0;
@@ -1048,7 +1054,7 @@ async function runAgent(placeholder, generation) {
     recordTurnStats(response.stats, response.content);
     const noProgress = (roundsWithoutProgress >= 3 || rounds >= 18) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
-      if (needsWebLookup && !hasToolActivity) return runDirectChat(placeholder, generation, true);
+      if (needsWebLookup && !hasSearchResults) return runDirectChat(placeholder, generation, true);
       const unsupportedClaim = !hasToolActivity && /\b(opened|played|playing|deleted|created|started|clicked|wrote|removed|launched|done)\b/i.test(response.content || '');
       if (unsupportedClaim && !groundingRetried) {
         groundingRetried = true;
@@ -1133,6 +1139,7 @@ async function runAgent(placeholder, generation) {
       if (desktopAction) previousDesktopActionSucceeded = Boolean(decision.approved) && !String(decision.result).startsWith('Tool error:');
       previousToolSucceeded = Boolean(decision.approved) && !String(decision.result).startsWith('Tool error:');
       madeProgress ||= previousToolSucceeded;
+      if (call.function.name === 'search_web' && previousToolSucceeded) hasSearchResults = true;
       if (!previousToolSucceeded) {
         failedCalls.add(fingerprint);
         if (call.function.name === 'run_terminal') terminalFailed = true;
