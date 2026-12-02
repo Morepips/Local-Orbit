@@ -1773,27 +1773,50 @@ fn open_youtube_search(_song_title: &str, _state: &AgentState) -> Result<String,
 }
 
 fn search_public_web(query: &str, state: &AgentState) -> Result<String, String> {
+    search_with_local_endpoint(query, state, std::env::var_os("ORBIT_SEARXNG_URL").as_deref())
+}
+
+fn search_with_local_endpoint(
+    query: &str,
+    state: &AgentState,
+    local_search: Option<&std::ffi::OsStr>,
+) -> Result<String, String> {
     let query = query.trim();
     if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
         return Err("Provide a public search query of 1–200 characters.".into());
     }
-    let mut url = Url::parse("https://html.duckduckgo.com/html/")
-        .map_err(|e| format!("Invalid web search endpoint: {e}"))?;
+    let provider = if local_search.is_some() { "SearXNG" } else { "DuckDuckGo" };
+    let mut url = match local_search {
+        Some(raw) => {
+            let raw = raw.to_str().ok_or("Invalid ORBIT_SEARXNG_URL.")?;
+            let mut endpoint = local_endpoint(raw)
+                .map_err(|_| "ORBIT_SEARXNG_URL must be a local HTTP URL.")?;
+            let path = format!("{}/search", endpoint.path().trim_end_matches('/'));
+            endpoint.set_path(&path);
+            endpoint.query_pairs_mut().append_pair("format", "json");
+            endpoint
+        }
+        None => Url::parse("https://html.duckduckgo.com/html/")
+            .map_err(|e| format!("Invalid web search endpoint: {e}"))?,
+    };
     url.query_pairs_mut().append_pair("q", query);
     state.require_running_turn()?;
     let body = tauri::async_runtime::block_on(async {
         let http = Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|_| "Could not initialize web search.")?;
         let response = http.get(url).send().await
-            .map_err(|_| "Web search could not reach DuckDuckGo.")?;
-        if response.status() == reqwest::StatusCode::ACCEPTED || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            .map_err(|_| format!("Web search could not reach {provider}."))?;
+        if provider == "DuckDuckGo" && matches!(response.status(), reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::TOO_MANY_REQUESTS) {
             return Err("DuckDuckGo temporarily blocked the automated lookup. No other search provider was contacted.".into());
         }
-        let mut response = response.error_for_status()
-            .map_err(|_| "DuckDuckGo returned a web search error.")?;
+        if !response.status().is_success() {
+            return Err(format!("{provider} returned HTTP {} during web search.", response.status()));
+        }
+        let mut response = response;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| "Web search was interrupted.")? {
             state.require_running_turn()?;
@@ -1805,7 +1828,32 @@ fn search_public_web(query: &str, state: &AgentState) -> Result<String, String> 
         Ok::<_, String>(body)
     })?;
     state.require_running_turn()?;
-    parse_search_results(&body)
+    if provider == "SearXNG" {
+        parse_searxng_results(&body)
+    } else {
+        parse_search_results(&body)
+    }
+}
+
+fn parse_searxng_results(body: &[u8]) -> Result<String, String> {
+    let payload: Value = serde_json::from_slice(body)
+        .map_err(|_| "SearXNG did not return JSON search results.")?;
+    let items = payload["results"].as_array().ok_or("SearXNG did not return a results list.")?;
+    let results: Vec<_> = items.iter().filter_map(|item| {
+        let url = Url::parse(item["url"].as_str()?).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || url.host().is_none()
+            || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        let title: String = item["title"].as_str()?.trim().chars().take(180).collect();
+        if title.is_empty() { return None; }
+        let description: String = item["content"].as_str().unwrap_or("").chars().take(550).collect();
+        Some(json!({ "title": title, "link": url.as_str(), "description": description }))
+    }).take(6).collect();
+    if results.is_empty() {
+        return Err("SearXNG returned no usable search results.".into());
+    }
+    Ok(json!({ "provider": "SearXNG", "evidence": "Search snippets only", "results": results }).to_string())
 }
 
 fn parse_search_results(body: &[u8]) -> Result<String, String> {
@@ -1847,6 +1895,29 @@ fn parse_search_results(body: &[u8]) -> Result<String, String> {
 
 #[cfg(test)]
 #[test]
+fn local_search_requests_json_and_keeps_source_links() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&mut socket).read_line(&mut request).unwrap();
+        assert!(request.starts_with("GET /search?format=json&q=wide+receivers+2026 "));
+        let body = r#"{"results":[{"title":"Season report","url":"https://example.org/report","content":"Current season data"},{"title":"Invalid","url":"file:///secret"}]}"#;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let result = search_with_local_endpoint("wide receivers 2026", &AgentState::default(), Some(std::ffi::OsStr::new(&endpoint))).unwrap();
+    server.join().unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["provider"], "SearXNG");
+    assert_eq!(result["results"].as_array().unwrap().len(), 1);
+    assert_eq!(result["results"][0]["link"], "https://example.org/report");
+    assert!(search_with_local_endpoint("test", &AgentState::default(), Some(std::ffi::OsStr::new("http://example.org"))).is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn web_search_keeps_direct_links_and_handles_challenges() {
     let html = br#"<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Freport&amp;rut=tracking">A &amp; B</a>
         <div class="result__snippet">Report &lt; 1 day old.</div></div>
@@ -1866,7 +1937,7 @@ fn web_search_keeps_direct_links_and_handles_challenges() {
 fn tool_definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{"name":"click_element","description":"FASTEST way to activate one exact, visible, enabled control by its accessible name using native Windows UI Automation. No screenshot or mouse coordinates needed. If the name is ambiguous, use inspect_desktop then click_ui_element with the exact window, control type, and match index. If the control has no safe accessibility action, use a fresh screenshot and click_mouse.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"app":{"type":"string","maxLength":80}},"required":["name"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"search_web","description":"Search public web results without opening a browser. Sends only the supplied public query to DuckDuckGo and returns snippets and links. Do not include private information.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"search_web","description":"Search public web results without opening a browser. Sends the public query to the configured search provider and returns snippets and links. Do not include private information.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"focus_app","description":"Focus an open app by window title. For a request to open an app, pass its exact Start menu name and set launch_if_closed. Inspect the new window after a launch request.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80},"launch_if_closed":{"type":"boolean"}},"required":["app"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_elements","description":"List up to 40 named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),

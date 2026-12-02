@@ -336,21 +336,25 @@ function pauseForUncertainDesktopAction(placeholder, error) {
   $('activityStatus').classList.remove('working'); $('activityStatus').textContent = 'Paused · check desktop';
   addActivity(note); messages.push({ role: 'assistant', content: note }); saveCurrentChat();
 }
-async function runDirectChat(placeholder, generation, lookupUnavailable = false) {
+async function runDirectChat(placeholder, generation) {
   const plainMessages = messages.filter((item) => ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' && !item.tool_calls).slice(-8);
   const system = 'You are Orbit, a helpful local assistant. Answer the user’s question directly and clearly. Ask only for information you need. Do not claim to have taken an action.';
   const requestMessages = [
-    { role: 'system', content: system + ' ' + statisticsGuidance + (lookupUnavailable
-      ? ' Live research could not be verified. Answer any stable part of the question from general knowledge. Do not guess current rankings, statuses or scores, claim to have browsed, or invent sources. Never substitute rankings, rosters or statistics from another season unless the user requested historical figures. If the user requires current data, explain what remains unknown.'
-      : ' Answer general questions from your own knowledge. For an undated ranking, give a reasonable illustrative ranking and state the assumptions instead of asking to use tools.') },
+    { role: 'system', content: system + ' ' + statisticsGuidance + ' Answer general questions from your own knowledge. For an undated ranking, give a reasonable illustrative ranking and state the assumptions instead of asking to use tools.' },
     ...plainMessages,
   ];
   const reply = await invoke('send_chat', { endpoint, model: selectedModel, messages: requestMessages, generation: currentGenerationPayload(), turnId: generation });
   if (generation !== conversationGeneration) return;
   recordTurnStats(reply.stats, reply.content);
-  const answer = reply.content || 'The model returned no final message.';
-  const content = lookupUnavailable ? 'I couldn’t verify live sources for this request.\n\n' + answer : answer;
+  const content = reply.content || 'The model returned no final message.';
   placeholder.classList.remove('thinking');
+  setAssistantText(placeholder.querySelector('.bubble'), content);
+  messages.push({ role: 'assistant', content });
+  return content;
+}
+function showLookupUnavailable(placeholder) {
+  const content = 'I couldn’t verify the requested information from web sources.';
+  placeholder.classList.remove('thinking', 'hide');
   setAssistantText(placeholder.querySelector('.bubble'), content);
   messages.push({ role: 'assistant', content });
   return content;
@@ -713,7 +717,7 @@ function toolTitle(call) {
     ? 'Runs as your Windows account. The command can access other files and the network. Inspect the exact command.'
     : name === 'write_file'
       ? 'This changes the path shown above. Review the complete contents before allowing.'
-      : name === 'search_web' ? 'Sends this query to DuckDuckGo. Orbit does not save the raw query or results in chat history.'
+      : name === 'search_web' ? 'Sends this query to the configured local search service, or to DuckDuckGo if none is configured. Orbit omits raw search queries and results from saved chat history.'
       : name === 'open_youtube' ? 'Opens YouTube search in your system default browser.'
       : name === 'focus_app' ? 'Focuses the named window or opens an exact Start menu match when requested.'
       : name === 'inspect_desktop' ? 'Reads accessible control names and window titles from the desktop.'
@@ -1001,7 +1005,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     'For consequential numbers, prioritize the original dataset, study, or methodology. Cite the source that actually supports the figure. If a snippet lacks the information needed to interpret a number reliably, say so before drawing a conclusion.',
     'Look for original records, data, or direct statements first, then independent specialists who show their evidence. Prefer those over mainstream coverage when they establish the same facts. Judge each source by its evidence, dates, and independence. A source being mainstream or alternative is not evidence for or against its claims.',
     'Check when the reported event happened. For material disputed claims, look for independent corroboration rather than multiple sites repeating one source. Notice repeated wording, shared citations, and clusters of outlets citing the same original source. Count shared reporting as one line of evidence. Describe observable patterns without inferring coordination or intent from repetition alone. Explain meaningful disagreements and distinguish established facts, source claims, and your own inference or recommendation.',
-    'Give a brief answer with direct links to results that support the findings. Search snippets are limited evidence. Never claim to have read the full pages or cite a link you did not receive from search. If results do not establish a claim, say what remains uncertain.'
+    'Give a brief answer with direct links to results that support the findings. Search snippets are limited evidence. Never claim to have read the full pages or cite a link you did not receive from search. For dated rankings or records, confirm the source covers the requested period. Do not substitute older figures. If results do not establish a claim, say what remains uncertain.'
   );
   if (isMusicRequest) rules.push('For music, use only the service the user names. Use open_youtube only when they ask to play or watch on YouTube, and open_spotify only when they ask for Spotify. Follow the tool result exactly; never claim playback unless confirmed. Do not inspect or click Spotify after open_spotify.');
   rules.push("For any question about this computer (installed software, driver or app versions, hardware, files, processes), never tell the user to run a command. Call run_terminal yourself and answer from its output. The shell is Windows PowerShell 5.1.");
@@ -1048,7 +1052,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         continue;
       }
       if (!hasToolActivity && /tool.?call|function.?call|unsupported.*tool|tools.*not supported/i.test(detail)) {
-        if (needsWebLookup) return runDirectChat(placeholder, generation, true);
+        if (needsWebLookup) return showLookupUnavailable(placeholder);
         const content = 'This model or endpoint rejected tool calling. Choose a tool-capable model for desktop and terminal work.';
         placeholder.classList.remove('thinking');
         setAssistantText(placeholder.querySelector('.bubble'), content);
@@ -1062,7 +1066,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     recordTurnStats(response.stats, response.content);
     const noProgress = (roundsWithoutProgress >= 3 || rounds >= 18) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
-      if (needsWebLookup && !hasSearchResults) return runDirectChat(placeholder, generation, true);
+      if (needsWebLookup && !hasSearchResults) return showLookupUnavailable(placeholder);
       const unsupportedClaim = !hasToolActivity && /\b(opened|played|playing|deleted|created|started|clicked|wrote|removed|launched|done)\b/i.test(response.content || '');
       if (unsupportedClaim && !groundingRetried) {
         groundingRetried = true;
