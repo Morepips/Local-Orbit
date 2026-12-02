@@ -272,17 +272,25 @@ function canContinueGroundedDesktopBatch(calls, nextIndex, previousSucceeded) {
 function requestNeedsWebLookup(text) {
   if (/\b(?:do not|don't|without)\s+(?:browse|search(?:ing)? (?:the )?web|use(?:ing)? (?:the )?(?:web|internet|browser))\b/i.test(text)) return false;
   if (/\b(?:browse|search|look up)\s+(?:on\s+)?(?:the\s+)?(?:web|internet|online)\b/i.test(text)) return true;
+  if (/\b(?:weather forecast|live scores?|breaking news|exchange rates?|stock price|injury reports?)\b/i.test(text)
+      || /\b(?:today|tonight|latest|this week|right now)\b/i.test(text)
+        && /\b(?:weather|headlines|scores?|standings|schedule|market|news|forecast)\b/i.test(text)) return true;
   const fantasy = /\bfantasy\s+(?:football|baseball|basketball|hockey|sports|league|lineup|roster)\b/i.test(text);
   return fantasy && /\b(?:start|sit|trade|waivers?|pick(?:up)?|drop|rankings?|projections?|injur\w*|matchups?|lineup|roster|week|today|tonight|latest|advice)\b/i.test(text);
 }
 function shouldUseAgentTools(requestText) {
   const text = String(requestText || '').trim();
   if (isProcessListRequest(text) || requestNeedsWebLookup(text)) return true;
-  if (!text || messages.some((item) => item.role === 'tool' || Array.isArray(item.content) || (Array.isArray(item.tool_calls) && item.tool_calls.length))) return true;
+  if (!text) return false;
+  if (/^(?:(?:hey|hi|hello|yo|thanks|thank you|good morning|good evening|what's up|how are you)(?:[,!. ]+(?:orbit|there|again))?)[!?.\s]*$/i.test(text)) return false;
   const conversationalLead = /^(?:what|why|when|where|who|which|how|is|are|am|do|does|did|can|could|would|should|tell me|explain|describe|compare|recommend|help me understand)\b/i.test(text);
-  if (!conversationalLead) return true;
   const asksForAction = /^(?:please\s+)?(?:do|make|create|edit|write|save|delete|remove|open|launch|start|stop|click|type|press|scroll|run|execute|build|compile|install|download|move|copy|rename|organize|inspect|search|find|read|list|schedule|send|play|watch|capture|switch|connect|check|verify|configure|set up|fix|update|change|set)\b|^(?:can|could|would|will)\s+(?:you|we)\s+(?:please\s+)?(?:do|make|create|edit|write|save|delete|remove|open|launch|start|stop|click|type|press|scroll|run|execute|build|install|download|move|copy|rename|organize|inspect|search|find|read|list|schedule|send|play|watch|capture|switch|connect|check|verify|configure|fix|update|change|set)\b|^(?:i want you to|i need you to|help me (?:to |with |fix|make|build|set up|install|configure))\b/i.test(text);
   if (asksForAction) return true;
+  if (!conversationalLead) {
+    return requestNeedsDesktopTools(text)
+      || /\b(?:terminal|powershell|files?|folders?|download|downlaod|install|commands?|codebase)\b/i.test(text)
+      || /^(?:yes[,\s]+)?(?:go ahead|do it|try again|retry)[.!\s]*$/i.test(text);
+  }
   return /\b(?:today|current|currently|latest|right now|weather|news|price|score|stock|exchange rate)\b/i.test(text);
 }
 function isProcessListRequest(requestText) {
