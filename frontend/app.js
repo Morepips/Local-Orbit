@@ -1357,6 +1357,76 @@ function appendInlineMarkdown(parent, source) {
   }
   if (cursor < source.length) parent.append(document.createTextNode(source.slice(cursor)));
 }
+function youtubeVideoId(href) {
+  try {
+    const url = new URL(href);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return null;
+    let id;
+    if (url.hostname === 'youtu.be') id = url.pathname.slice(1);
+    else if (['www.youtube.com', 'youtube.com', 'm.youtube.com'].includes(url.hostname)) {
+      id = url.pathname === '/watch' ? url.searchParams.get('v') : /^\/(?:shorts|embed)\/([^/]+)$/.exec(url.pathname)?.[1];
+    }
+    return /^[A-Za-z0-9_-]{11}$/.test(id || '') ? id : null;
+  } catch { return null; }
+}
+
+function appendYouTubeCards(bubble) {
+  const ids = new Set([...bubble.querySelectorAll('a[href]')].map((link) => youtubeVideoId(link.href)).filter(Boolean));
+  for (const id of [...ids].slice(0, 3)) {
+    const card = document.createElement('section');
+    card.className = 'video-card';
+    card.setAttribute('aria-label', 'YouTube video');
+    const media = document.createElement('div');
+    media.className = 'video-card-media';
+    media.hidden = true;
+    const actions = document.createElement('div');
+    actions.className = 'video-card-actions';
+    const preview = document.createElement('button');
+    preview.type = 'button';
+    preview.textContent = 'Load thumbnail';
+    const play = document.createElement('button');
+    play.type = 'button';
+    play.textContent = 'Play here';
+    const external = document.createElement('a');
+    external.href = 'https://www.youtube.com/watch?v=' + id;
+    external.target = '_blank';
+    external.rel = 'noopener noreferrer';
+    external.textContent = 'Open on YouTube';
+    preview.addEventListener('click', () => {
+      const img = document.createElement('img');
+      img.alt = 'YouTube video thumbnail';
+      img.referrerPolicy = 'no-referrer';
+      img.src = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
+      media.replaceChildren(img);
+      media.hidden = false;
+      preview.disabled = true;
+    });
+    play.addEventListener('click', () => {
+      if (media.querySelector('iframe')) {
+        media.replaceChildren();
+        media.hidden = true;
+        preview.disabled = false;
+        play.textContent = 'Play here';
+        return;
+      }
+      const player = document.createElement('iframe');
+      player.title = 'YouTube video player';
+      player.sandbox.value = 'allow-scripts allow-same-origin allow-presentation';
+      player.referrerPolicy = 'strict-origin-when-cross-origin';
+      player.allow = 'encrypted-media; fullscreen; picture-in-picture';
+      player.allowFullscreen = true;
+      player.src = 'https://www.youtube-nocookie.com/embed/' + id;
+      media.replaceChildren(player);
+      media.hidden = false;
+      preview.disabled = true;
+      play.textContent = 'Close player';
+    });
+    actions.append(preview, play, external);
+    card.append(media, actions);
+    bubble.append(card);
+  }
+}
+
 function renderAssistantMarkdown(bubble, source) {
   bubble.classList.remove('thinking-indicator');
   bubble.removeAttribute('role');
@@ -1398,6 +1468,7 @@ function renderAssistantMarkdown(bubble, source) {
     paragraph.push(line.trim()); index += 1;
   }
   flushParagraph();
+  appendYouTubeCards(bubble);
   const messageHeader = bubble.closest('.msg')?.querySelector('.who');
   messageHeader?.querySelectorAll(':scope > .copy-button').forEach((button) => button.remove());
   addCopyButton(messageHeader || bubble, rawText, 'Copy Orbit response');
