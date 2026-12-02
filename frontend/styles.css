@@ -69,6 +69,8 @@ body[data-theme=glass-light]{color-scheme:light;--bg:transparent;--panel:rgba(24
 .tool-activity-summary::before{content:"›";display:inline-grid;place-items:center;width:14px;height:14px;border:1px solid var(--line);border-radius:4px;color:var(--muted);font-size:13px;line-height:1;transition:transform .15s}
 .tool-activity[open]>.tool-activity-summary::before{transform:rotate(90deg)}
 .tool-activity-summary:hover{background:color-mix(in srgb,var(--text) 5%,transparent);color:var(--text)}
+.tool-activity-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tool-activity-command-label{font-family:var(--terminal-font,"Cascadia Code"),Consolas,monospace}
 .tool-activity-status{margin-left:auto;color:var(--muted);font-size:10px}
 .tool-activity-body{margin:2px 0 8px 15px;padding:2px 0 2px 13px;border-left:1px solid var(--line)}
 .tool-activity-body>pre:not(.tool-output){margin:4px 0;padding:8px 10px;border:0;background:transparent;color:var(--sub);font-size:11px}

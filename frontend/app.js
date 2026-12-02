@@ -720,10 +720,10 @@ function toolTitle(call) {
   return { title, detail, warning };
 }
 function createToolGroup(calls) {
-  const group = document.createElement('details'); group.className = 'tool-group';
+  const group = document.createElement('details'); group.className = 'tool-group'; group.open = true;
   const summary = document.createElement('summary'); summary.className = 'tool-group-summary';
   const commandsOnly = calls.every((call) => call.function.name === 'run_terminal');
-  summary.textContent = commandsOnly ? 'Running commands…' : 'Using tools…';
+  summary.textContent = 'Background activity';
   const items = document.createElement('div'); items.className = 'tool-group-items';
   group.append(summary, items); $('messages').append(group); scheduleWorkspaceBottomScroll(true);
   return { group, summary, items, calls, commandsOnly };
@@ -731,7 +731,7 @@ function createToolGroup(calls) {
 function appendToolGroupCalls(toolGroup, calls) {
   toolGroup.calls.push(...calls);
   toolGroup.commandsOnly = toolGroup.calls.every((call) => call.function.name === 'run_terminal');
-  toolGroup.summary.textContent = toolGroup.commandsOnly ? 'Running commands…' : 'Using tools…';
+  toolGroup.summary.textContent = 'Background activity';
 }
 function createToolCard(call, needsApproval, container = null) {
   const display = toolTitle(call);
@@ -740,13 +740,21 @@ function createToolCard(call, needsApproval, container = null) {
   card.open = !!needsApproval; if (!needsApproval && ['capture_screen','inspect_desktop','move_mouse','click_mouse','scroll_mouse'].includes(call.function.name)) card.classList.add('quiet');
   const title = document.createElement('summary');
   title.className = 'tool-activity-summary';
-  const label = document.createElement('span'); label.textContent = display.title;
+  const label = document.createElement('span');
+  label.className = 'tool-activity-label';
+  label.textContent = display.title;
+  card.dataset.toolName = call.function.name;
   const state = document.createElement('span'); state.className = 'tool-activity-status'; state.textContent = needsApproval ? 'Approval needed' : 'Running…';
   title.append(label, state);
   const detail = document.createElement('pre'); detail.textContent = display.detail;
   if (call.function.name === 'run_terminal') {
     const shell = document.createElement('div'); shell.className = 'tool-activity-shell'; shell.textContent = 'Shell';
     const args = JSON.parse(call.function.arguments || '{}');
+    if (typeof args.command === 'string' && args.command.trim()) {
+      label.textContent = args.command.trim().replace(/\s+/g, ' ');
+      label.classList.add('tool-activity-command-label');
+      title.setAttribute('aria-label', 'Run terminal command: ' + label.textContent);
+    }
     const command = document.createElement('pre'); command.className = 'tool-command'; command.textContent = args.command || '';
     addCopyButton(command, args.command || '', 'Copy terminal command');
     const directory = document.createElement('div'); directory.className = 'tool-activity-directory'; directory.textContent = `Working directory: ${args.working_directory || homeDirectory}`;
@@ -1126,6 +1134,7 @@ async function runAgent(placeholder, generation) {
         continue;
       }
       const activityLabel = ({ search_web: 'Searching the web', open_youtube: 'Opening YouTube', run_terminal: 'Running terminal', inspect_desktop: 'Checking desktop', click_ui_element: 'Using desktop control', capture_screen: 'Capturing screen', move_mouse: 'Moving mouse', click_mouse: 'Clicking', scroll_mouse: 'Scrolling', type_text: 'Typing', press_key: 'Pressing a key', hotkey: 'Using keyboard shortcut', read_file: 'Reading file', write_file: 'Writing file', list_files: 'Checking files' })[call.function.name] || 'Working on task';
+      toolGroup.summary.textContent = activityLabel + '…';
       workEtaActivity = activityLabel;
       updateWorkEta();
       const decision = accessMode === 'full'
@@ -1172,7 +1181,7 @@ async function runAgent(placeholder, generation) {
           : toolGroup.commandsOnly ? `Ran ${actionCount === 1 ? 'a command' : 'commands'}`
             : actionCount === 1 ? 'Used a tool' : `Used ${actionCount} tools`
       : failedCard?.querySelector('.tool-activity-status')?.textContent === 'Failed'
-        ? failedCard.querySelector('.tool-activity-summary span')?.textContent === 'Run terminal command' ? 'Command failed' : 'Tool failed'
+        ? failedCard.dataset.toolName === 'run_terminal' ? 'Command failed' : 'Tool failed'
         : denied ? 'Action denied' : needsAttention ? 'Needs attention'
           : toolGroup.commandsOnly ? 'Running commands…' : 'Using tools…';
     toolGroup.summary.title = toolGroup.calls.map((call) => {
@@ -1437,10 +1446,14 @@ async function sendMessage() {
   try {
     if (literalCommand) {
       const call = { id: createId(), function: { name: 'run_terminal', arguments: JSON.stringify({ command: literalCommand }) } };
+      const activity = createToolGroup([call]);
+      activity.summary.textContent = 'Running terminal…';
       const result = accessMode === 'full'
-        ? await executeToolCall(call, createToolCard(call, false), false, generation)
-        : (await requestToolApproval(call, null, generation)).result;
+        ? await executeToolCall(call, createToolCard(call, false, activity.items), false, generation)
+        : (await requestToolApproval(call, activity.items, generation)).result;
       if (generation !== conversationGeneration) return;
+      const status = activity.items.querySelector('.tool-activity-status')?.textContent;
+      activity.summary.textContent = status === 'Completed' ? 'Ran a command' : status === 'Failed' ? 'Command failed' : 'Command did not complete';
       placeholder.classList.remove('thinking');
       placeholder.querySelector('.bubble').textContent = result;
       messages.push({ role: 'assistant', content: result });
