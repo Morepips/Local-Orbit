@@ -1772,9 +1772,99 @@ fn open_youtube_search(_song_title: &str, _state: &AgentState) -> Result<String,
     Err("Opening a default browser for YouTube is only supported on Windows.".into())
 }
 
+#[derive(Deserialize)]
+struct SearchFeed {
+    channel: SearchChannel,
+}
+
+#[derive(Deserialize)]
+struct SearchChannel {
+    #[serde(rename = "item", default)]
+    items: Vec<SearchResult>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SearchResult {
+    title: String,
+    link: String,
+    #[serde(default)]
+    description: String,
+}
+
+fn search_public_web(query: &str, state: &AgentState) -> Result<String, String> {
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
+        return Err("Provide a public search query of 1–200 characters.".into());
+    }
+    let mut url = Url::parse("https://www.bing.com/search")
+        .map_err(|e| format!("Invalid web search endpoint: {e}"))?;
+    url.query_pairs_mut().append_pair("format", "rss").append_pair("q", query);
+    state.require_running_turn()?;
+    let body = tauri::async_runtime::block_on(async {
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|_| "Could not initialize web search.")?;
+        let mut response = http.get(url).send().await
+            .map_err(|_| "Web search could not reach Bing.")?
+            .error_for_status()
+            .map_err(|_| "Bing returned a web search error.")?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "Web search was interrupted.")? {
+            state.require_running_turn()?;
+            if body.len() + chunk.len() > 256 * 1024 {
+                return Err("Web search returned too much data.".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<_, String>(body)
+    })?;
+    state.require_running_turn()?;
+    parse_search_feed(&body)
+}
+
+fn parse_search_feed(body: &[u8]) -> Result<String, String> {
+    let feed: SearchFeed = quick_xml::de::from_reader(body)
+        .map_err(|_| "Bing returned an unreadable search feed.")?;
+    let results: Vec<_> = feed.channel.items.into_iter().filter(|item| {
+        Url::parse(&item.link).is_ok_and(|link| {
+            matches!(link.scheme(), "https" | "http") && link.host().is_some()
+                && link.username().is_empty() && link.password().is_none()
+        })
+    }).take(6).map(|item| SearchResult {
+        title: item.title.chars().take(180).collect(),
+        description: item.description.chars().take(550).collect(),
+        ..item
+    }).collect();
+    if results.is_empty() {
+        return Err("No public search results were returned.".into());
+    }
+    Ok(json!({ "provider": "Bing", "evidence": "Search snippets only", "results": results }).to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn web_search_feed_decodes_snippets_and_keeps_only_web_links() {
+    let feed = br#"<rss><channel><title>Search</title>
+        <item><title>A &amp; B</title><link>https://example.org/report</link>
+            <description>Report &lt; 1 day old.</description></item>
+        <item><title>Unsafe link</title><link>javascript:alert(1)</link></item>
+        <item><title>Credentials</title><link>https://user:secret@example.org/</link></item>
+        <item><title>No snippet</title><link>https://example.org/other</link></item>
+    </channel></rss>"#;
+    let result: Value = serde_json::from_str(&parse_search_feed(feed).unwrap()).unwrap();
+    let items = result["results"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["title"], "A & B");
+    assert_eq!(items[0]["description"], "Report < 1 day old.");
+    assert!(parse_search_feed(b"<rss><channel/></rss>").is_err());
+}
+
 fn tool_definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{"name":"click_element","description":"FASTEST way to activate one exact, visible, enabled control by its accessible name using native Windows UI Automation. No screenshot or mouse coordinates needed. If the name is ambiguous, use inspect_desktop then click_ui_element with the exact window, control type, and match index. If the control has no safe accessibility action, use a fresh screenshot and click_mouse.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"app":{"type":"string","maxLength":80}},"required":["name"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"search_web","description":"Search public web results without opening a browser. Sends only the supplied public query to Bing and returns snippets and links. Do not include private information.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"focus_app","description":"Focus an open app by window title. For a request to open an app, pass its exact Start menu name and set launch_if_closed. Inspect the new window after a launch request.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80},"launch_if_closed":{"type":"boolean"}},"required":["app"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_elements","description":"List up to 40 named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
@@ -2215,6 +2305,7 @@ if ($exact.Count -eq 1) {{
             }
             Ok(format!("Focused '{name}'."))
         }
+        "search_web" => search_public_web(args.get("query").and_then(Value::as_str).ok_or("A public search query is required.")?, state),
         "list_elements" => { let a = args.get("app").and_then(Value::as_str).unwrap_or(""); inspect_desktop_ui(Some(a)) }
         "open_spotify" => { let q = args.get("query").and_then(Value::as_str).ok_or("A song and artist query is required.")?; let q = q.replace('+', " "); let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{:02X}", b) }).collect(); std::process::Command::new("explorer").arg(format!("spotify:search:{}", enc)).spawn().map_err(|e| format!("Could not open Spotify: {}", e))?; std::thread::sleep(std::time::Duration::from_millis(2500)); require_computer_control(state)?; { let _ = run_uia("focus", "", "Spotify"); require_computer_control(state)?; match run_uia("spotify_play", &q, "Spotify") { Ok(r) if r.starts_with("OK") => Ok(format!("Spotify confirmed: {}. Reply with one short line saying what is playing. Do not click or screenshot anything.", r)), Ok(r) => Ok(format!("Spotify status: {}. Do NOT click or take screenshots in Spotify. Tell the user exactly what is playing and that it may not be the requested song.", r)), Err(e) => Ok(format!("Spotify check failed ({}). Do NOT click or take screenshots in Spotify. Tell the user the search was opened.", e)) } } } "open_youtube" => {
             let song_title = args
