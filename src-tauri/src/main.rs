@@ -2161,16 +2161,48 @@ fn execute_agent_tool_inner(
             #[cfg(windows)]
             if launch && result.as_ref().is_err_and(|error| error.starts_with("No open window matched")) {
                 require_computer_control(state)?;
-                // Use an exact name from the registered Start menu list.
+                // A partial match is only a suggestion. Launch an exact, unique registration.
                 let encoded_name = base64::engine::general_purpose::STANDARD.encode(name);
-                let script = format!(
-                    "$appName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_name}'))\n\
-                     $apps = @(Get-StartApps | Where-Object Name -eq $appName)\n\
-                     if ($apps.Count -ne 1) {{ throw 'No unique app matched that exact Start menu name.' }}\n\
-                     Start-Process explorer.exe -ArgumentList ('shell:AppsFolder\\' + $apps[0].AppID)"
-                );
+                let script = format!(r#"
+$ErrorActionPreference = 'Stop'
+$appName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_name}'))
+$registered = @(Get-StartApps)
+$exact = @($registered | Where-Object Name -eq $appName | Sort-Object AppID -Unique)
+if ($exact.Count -eq 1) {{
+    Start-Process explorer.exe -ArgumentList ('shell:AppsFolder\' + $exact[0].AppID)
+    Write-Output 'ORBIT_APP_LAUNCHED'
+}} elseif ($exact.Count -gt 1) {{
+    Write-Output 'ORBIT_APP_AMBIGUOUS'
+}} else {{
+    Write-Output 'ORBIT_APP_MISSING'
+    $registered | Where-Object {{ $_.Name.IndexOf($appName, [StringComparison]::OrdinalIgnoreCase) -ge 0 }} |
+        Select-Object -ExpandProperty Name -Unique | Select-Object -First 5
+}}
+"#);
                 let home = user_home_directory()?;
-                run_terminal_command(&home, &script, state)?;
+                let output = run_terminal_command(&home, &script, state)?;
+                let mut lines = output.lines();
+                match lines.next().map(str::trim) {
+                    Some("ORBIT_APP_LAUNCHED") => {}
+                    Some("ORBIT_APP_AMBIGUOUS") => return Err(format!(
+                        "Multiple installed apps have the exact Start menu name '{name}'. Ask the user which app they mean."
+                    )),
+                    Some("ORBIT_APP_MISSING") => {
+                        let suggestions = lines
+                            .take_while(|line| !line.is_empty() && !line.starts_with('['))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if suggestions.is_empty() {
+                            return Err(format!(
+                                "Windows has no registered Start menu app named '{name}' and found no matching names. Report that the app is unavailable. Do not guess alternate names."
+                            ));
+                        }
+                        return Err(format!(
+                            "No exact Start menu match for '{name}'. Registered names containing that text: {suggestions}. Retry only if one is clearly the requested app."
+                        ));
+                    }
+                    _ => return Err("Windows did not return a recognized app launch result.".into()),
+                }
                 return Ok(format!("Requested Windows to open '{name}'. Inspect its window to confirm it launched."));
             }
             #[cfg(not(windows))]
