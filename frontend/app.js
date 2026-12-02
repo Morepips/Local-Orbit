@@ -276,12 +276,19 @@ function isGeneralFantasyRanking(text) {
     && !/^(?:please\s+)?(?:open|save|export|send|post|write|update|change|edit|create a file)\b/i.test(text)
     && !/\b(?:current(?:ly)?|latest|live|updated?|today|tonight|this (?:week|season|year)|right now|week\s+\d+|injur\w*|waivers?|matchups?|projections?|20\d{2})\b/i.test(text);
 }
+function isLocalInformationRequest(text) {
+  return /\b(?:on (?:my|this) (?:pc|computer|device|machine)|my (?:files?|folders?|computer|pc|installed|local)|locally installed|installed (?:on|locally)|(?:driver|app|software) version (?:on|installed))\b/i.test(text);
+}
 function requestNeedsWebLookup(text, previousRequest = '') {
   if (/\b(?:do not|don't|without)\s+(?:browse|search(?:ing)? (?:the )?web|use(?:ing)? (?:the )?(?:web|internet|browser))\b/i.test(text)) return false;
   if (/\b(?:browse|search|look up)\s+(?:on\s+)?(?:the\s+)?(?:web|internet|online)\b/i.test(text)) return true;
-  if (/\b(?:weather forecast|live scores?|breaking news|exchange rates?|stock price|injury reports?)\b/i.test(text)
-      || /\b(?:today|tonight|latest|this week|right now)\b/i.test(text)
-        && /\b(?:weather|headlines|scores?|standings|schedule|market|news|forecast)\b/i.test(text)) return true;
+  if (isLocalInformationRequest(text) || isProcessListRequest(text)
+      || /^(?:please\s+)?(?:open|install|download|run|launch|save|export|send|post|edit|delete|update|play)\b/i.test(text)) return false;
+  if (!/^(?:what (?:is|are)|explain|define)\s+(?:a |an |the )?(?:stock price|exchange rates?|injury report|weather forecast|software versions?|release notes)\s*(?:\?|$)/i.test(text)) {
+    if (/\b(?:weather (?:forecast|in|for)|live scores?|breaking news|exchange rate (?:for|between)|stock price|injury reports?)\b/i.test(text)
+        || /\b(?:today|tonight|latest|current(?:ly)?|this (?:week|month|season|year)|right now|newest|up[- ]to[- ]date)\b/i.test(text)
+          && /\b(?:weather|headlines|scores?|standings|schedules?|market|news|forecast|versions?|releases?|prices?|rankings?|rosters?|rates?|laws?|rules?|requirements?|guidelines?|officeholders?|president|prime minister|ceo)\b/i.test(text)) return true;
+  }
   const sportsContext = /\b(?:fantasy|NFL|MLB|NBA|NHL|wide receivers?|quarterbacks?|running backs?|tight ends?)\b/i;
   const datedSportsRequest = /\b(?:20\d{2}(?:\s*[-–—/]\s*(?:20)?\d{2})?|this (?:week|season|year)|next (?:week|season|year)|week\s+\d+|latest|current(?:ly)?)\b/i;
   const shortFollowUp = /^(?:(?:no|actually|what about|how about|i mean|for)\s*[,.:]?\s*)*(?:the\s+)?(?:20\d{2}(?:\s*[-–—/]\s*(?:20)?\d{2})?|(?:this|next|last)\s+(?:week|season|year)|week\s+\d+|latest|current)(?:\s+season|\s+rankings?)?[.!?\s]*$/i;
@@ -293,7 +300,7 @@ function requestNeedsWebLookup(text, previousRequest = '') {
 }
 function shouldUseAgentTools(requestText, previousRequest = '') {
   const text = String(requestText || '').trim();
-  if (isProcessListRequest(text) || requestNeedsWebLookup(text, previousRequest)) return true;
+  if (isProcessListRequest(text) || isLocalInformationRequest(text) || requestNeedsWebLookup(text, previousRequest)) return true;
   if (isGeneralFantasyRanking(text)) return false;
   if (!text) return false;
   if (/^(?:(?:hey|hi|hello|yo|thanks|thank you|good morning|good evening|what's up|how are you)(?:[,!. ]+(?:orbit|there|again))?)[!?.\s]*$/i.test(text)) return false;
@@ -305,7 +312,7 @@ function shouldUseAgentTools(requestText, previousRequest = '') {
       || /\b(?:terminal|powershell|files?|folders?|download|downlaod|install|commands?|codebase)\b/i.test(text)
       || /^(?:yes[,\s]+)?(?:go ahead|do it|try again|retry)[.!\s]*$/i.test(text);
   }
-  return /\b(?:today|current|currently|latest|right now|weather|news|price|score|stock|exchange rate)\b/i.test(text);
+  return false;
 }
 function isProcessListRequest(requestText) {
   return /\b(?:what\s+(?:process(?:es)?|programs?|apps?)\b.{0,50}\b(?:running|open|active)|what\s+am\s+i\s+running\b|what(?:'s|\s+is)\s+running\b.{0,40}\b(?:pc|computer|system)|(?:list|show|check|see|inspect)\b.{0,40}\b(?:running\s+)?(?:processes|programs|apps)|task\s+manager)\b/i.test(String(requestText || ''));
@@ -1000,16 +1007,15 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   if (isProcessRequest) rules.push('The user asks about processes or apps running on this computer. Use a read-only command appropriate to the current operating system and report only useful results.');
   if (needsDesktop && !isProcessRequest) rules.push('For a GUI task, use the built-in desktop tools first. When asked to open an app, call focus_app with its exact Start menu name and launch_if_closed. For an already-open app, start with inspect_desktop using the target window title. Use the exact accessible names and window title from that inspection. For a short sequence of visible, unambiguous buttons in the same window, send ordered click_ui_element calls together with control_type Button and omit match_index for unique controls. Follow the clicks with one inspect_desktop to verify the result. Use one action at a time if a step opens a dialog or changes the target. Keep commentary short and start with a tool call. Named accessibility actions can work even when Windows denies focusing an already-open window. After a focus denial, try the target window\'s named controls without repeating focus. If mouse or keyboard input requires the target in front and it is not, ask the user to bring it forward. When accessibility does not expose the target, use capture_screen. Set text_only for reading labels or moving to explicit preview coordinates. Request the image for icons, layout, or ambiguous targets. Call click_mouse directly with coordinates from that capture when a click is needed; click_mouse already moves the pointer. Use the post-click image when supplied and stop when the requested result is confirmed. Use built-in screen capture for images, never shell scripts, temporary screenshot files, or read_file. Use a direct OS command only when the user requests it or the outcome is a system operation that does not require a GUI.');
   if (needsWebLookup) rules.push(
-    'Use search_web for current public information. Keep private information out of search queries.',
+    'Use search_web for current public information. Keep private information out of search queries. Today is ' + new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) + ' on the user’s device.',
     statisticsGuidance,
     'For consequential numbers, prioritize the original dataset, study, or methodology. Cite the source that actually supports the figure. If a snippet lacks the information needed to interpret a number reliably, say so before drawing a conclusion.',
     'Look for original records, data, or direct statements first, then independent specialists who show their evidence. Prefer those over mainstream coverage when they establish the same facts. Judge each source by its evidence, dates, and independence. A source being mainstream or alternative is not evidence for or against its claims.',
-    'Check when the reported event happened. For material disputed claims, look for independent corroboration rather than multiple sites repeating one source. Notice repeated wording, shared citations, and clusters of outlets citing the same original source. Count shared reporting as one line of evidence. Describe observable patterns without inferring coordination or intent from repetition alone. Explain meaningful disagreements and distinguish established facts, source claims, and your own inference or recommendation.',
+    'Check both the publication date and when the reported event took place. Prefer the newest relevant evidence that supports the claim. Label the date or period your answer covers, and say when recency cannot be verified. For material disputed claims, look for independent corroboration rather than multiple sites repeating one source. Notice repeated wording, shared citations, and clusters of outlets citing the same original source. Count shared reporting as one line of evidence. Describe observable patterns without inferring coordination or intent from repetition alone. Explain meaningful disagreements and distinguish established facts, source claims, and your own inference or recommendation.',
     'Give a brief answer with direct links to results that support the findings. Search snippets are limited evidence. Never claim to have read the full pages or cite a link you did not receive from search. For dated rankings or records, confirm the source covers the requested period. Do not substitute older figures. If results do not establish a claim, say what remains uncertain.'
   );
   if (isMusicRequest) rules.push('For music, use only the service the user names. Use open_youtube only when they ask to play or watch on YouTube, and open_spotify only when they ask for Spotify. Follow the tool result exactly; never claim playback unless confirmed. Do not inspect or click Spotify after open_spotify.');
   rules.push("For any question about this computer (installed software, driver or app versions, hardware, files, processes), never tell the user to run a command. Call run_terminal yourself and answer from its output. The shell is Windows PowerShell 5.1.");
-  if (!needsDesktop && !needsWebLookup && /\b(?:today|current|currently|latest|right now|weather|news|price|score|stock|exchange rate)\b/i.test(currentRequest)) rules.push('For current facts or weather, fetch a current result with run_terminal and answer from it. If you cannot verify it, say so.');
   const agentInstructions = rules.join('\n\n');
   if (messages[0]?.role !== 'system') messages.unshift({ role: 'system', content: agentInstructions });
   else messages[0].content = agentInstructions;

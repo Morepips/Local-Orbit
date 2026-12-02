@@ -1848,7 +1848,10 @@ fn parse_searxng_results(body: &[u8]) -> Result<String, String> {
         let title: String = item["title"].as_str()?.trim().chars().take(180).collect();
         if title.is_empty() { return None; }
         let description: String = item["content"].as_str().unwrap_or("").chars().take(550).collect();
-        Some(json!({ "title": title, "link": url.as_str(), "description": description }))
+        let published_date: Option<String> = item["publishedDate"]
+            .as_str()
+            .map(|value| value.chars().take(80).collect());
+        Some(json!({ "title": title, "link": url.as_str(), "description": description, "published_date": published_date }))
     }).take(6).collect();
     if results.is_empty() {
         return Err("SearXNG returned no usable search results.".into());
@@ -1904,7 +1907,7 @@ fn local_search_requests_json_and_keeps_source_links() {
         let mut request = String::new();
         BufReader::new(&mut socket).read_line(&mut request).unwrap();
         assert!(request.starts_with("GET /search?format=json&q=wide+receivers+2026 "));
-        let body = r#"{"results":[{"title":"Season report","url":"https://example.org/report","content":"Current season data"},{"title":"Invalid","url":"file:///secret"}]}"#;
+        let body = r#"{"results":[{"title":"Season report","url":"https://example.org/report","content":"Current season data","publishedDate":"2026-12-01T00:00:00Z"},{"title":"Invalid","url":"file:///secret"}]}"#;
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
     });
     let result = search_with_local_endpoint("wide receivers 2026", &AgentState::default(), Some(std::ffi::OsStr::new(&endpoint))).unwrap();
@@ -1913,6 +1916,7 @@ fn local_search_requests_json_and_keeps_source_links() {
     assert_eq!(result["provider"], "SearXNG");
     assert_eq!(result["results"].as_array().unwrap().len(), 1);
     assert_eq!(result["results"][0]["link"], "https://example.org/report");
+    assert_eq!(result["results"][0]["published_date"], "2026-12-01T00:00:00Z");
     assert!(search_with_local_endpoint("test", &AgentState::default(), Some(std::ffi::OsStr::new("http://example.org"))).is_err());
 }
 
