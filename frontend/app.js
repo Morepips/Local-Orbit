@@ -276,19 +276,24 @@ function isGeneralFantasyRanking(text) {
     && !/^(?:please\s+)?(?:open|save|export|send|post|write|update|change|edit|create a file)\b/i.test(text)
     && !/\b(?:current(?:ly)?|latest|live|updated?|today|tonight|this (?:week|season|year)|right now|week\s+\d+|injur\w*|waivers?|matchups?|projections?|20\d{2})\b/i.test(text);
 }
-function requestNeedsWebLookup(text) {
+function requestNeedsWebLookup(text, previousRequest = '') {
   if (/\b(?:do not|don't|without)\s+(?:browse|search(?:ing)? (?:the )?web|use(?:ing)? (?:the )?(?:web|internet|browser))\b/i.test(text)) return false;
   if (/\b(?:browse|search|look up)\s+(?:on\s+)?(?:the\s+)?(?:web|internet|online)\b/i.test(text)) return true;
   if (/\b(?:weather forecast|live scores?|breaking news|exchange rates?|stock price|injury reports?)\b/i.test(text)
       || /\b(?:today|tonight|latest|this week|right now)\b/i.test(text)
         && /\b(?:weather|headlines|scores?|standings|schedule|market|news|forecast)\b/i.test(text)) return true;
+  const sportsContext = /\b(?:fantasy|NFL|MLB|NBA|NHL|wide receivers?|quarterbacks?|running backs?|tight ends?)\b/i;
+  const datedSportsRequest = /\b(?:20\d{2}(?:\s*[-–—/]\s*(?:20)?\d{2})?|this (?:week|season|year)|next (?:week|season|year)|week\s+\d+|latest|current(?:ly)?)\b/i;
+  const shortFollowUp = /^(?:(?:no|actually|what about|how about|i mean|for)\s*[,.:]?\s*)*(?:the\s+)?(?:20\d{2}(?:\s*[-–—/]\s*(?:20)?\d{2})?|(?:this|next|last)\s+(?:week|season|year)|week\s+\d+|latest|current)(?:\s+season|\s+rankings?)?[.!?\s]*$/i;
+  if ((sportsContext.test(text) && datedSportsRequest.test(text))
+      || (sportsContext.test(previousRequest) && shortFollowUp.test(text))) return true;
   if (isGeneralFantasyRanking(text)) return false;
   const fantasy = /\bfantasy\s+(?:football|baseball|basketball|hockey|sports|league|lineup|roster)\b/i.test(text);
   return fantasy && /\b(?:start|sit|trade|waivers?|pick(?:up)?|drop|rankings?|projections?|injur\w*|matchups?|lineup|roster|week|season|today|tonight|latest|advice|current(?:ly)?|20\d{2})\b/i.test(text);
 }
-function shouldUseAgentTools(requestText) {
+function shouldUseAgentTools(requestText, previousRequest = '') {
   const text = String(requestText || '').trim();
-  if (isProcessListRequest(text) || requestNeedsWebLookup(text)) return true;
+  if (isProcessListRequest(text) || requestNeedsWebLookup(text, previousRequest)) return true;
   if (isGeneralFantasyRanking(text)) return false;
   if (!text) return false;
   if (/^(?:(?:hey|hi|hello|yo|thanks|thank you|good morning|good evening|what's up|how are you)(?:[,!. ]+(?:orbit|there|again))?)[!?.\s]*$/i.test(text)) return false;
@@ -336,7 +341,7 @@ async function runDirectChat(placeholder, generation, lookupUnavailable = false)
   const system = 'You are Orbit, a helpful local assistant. Answer the user’s question directly and clearly. Ask only for information you need. Do not claim to have taken an action.';
   const requestMessages = [
     { role: 'system', content: system + ' ' + statisticsGuidance + (lookupUnavailable
-      ? ' Live research could not be verified. Answer any stable part of the question from general knowledge. Do not guess current rankings, statuses or scores, claim to have browsed, or invent sources. If the user requires current data, explain what remains unknown.'
+      ? ' Live research could not be verified. Answer any stable part of the question from general knowledge. Do not guess current rankings, statuses or scores, claim to have browsed, or invent sources. Never substitute rankings, rosters or statistics from another season unless the user requested historical figures. If the user requires current data, explain what remains unknown.'
       : ' Answer general questions from your own knowledge. For an undated ranking, give a reasonable illustrative ranking and state the assumptions instead of asking to use tools.') },
     ...plainMessages,
   ];
@@ -977,11 +982,11 @@ function isSearchSubmitBatch(calls) {
       entryArgs.clear_first === true && submitArgs.key === 'enter';
   } catch { return false; }
 }
-async function runAgent(placeholder, generation) {
+async function runAgent(placeholder, generation, previousRequest = '') {
   const currentRequest = messages.at(-1).content;
   const isProcessRequest = isProcessListRequest(currentRequest);
   const isMusicRequest = /\b(play|listen|song|music|track)\b/i.test(currentRequest);
-  const needsWebLookup = requestNeedsWebLookup(currentRequest);
+  const needsWebLookup = requestNeedsWebLookup(currentRequest, previousRequest);
   const needsDesktop = !needsWebLookup && requestNeedsDesktopTools(currentRequest);
   const rules = [
     'You are Orbit, a local task assistant. Complete the requested outcome rather than only describing a plan. Keep the task focused, choose the shortest reliable sequence, and verify once with the cheapest useful evidence. Never claim an action succeeded without evidence. A later inspection proves only the current state. If a prior turn stopped or failed, say which steps were confirmed in that turn and do not attribute changes found later to your earlier work unless its tool results establish that.',
@@ -1421,6 +1426,8 @@ async function sendMessage() {
   const literalCommand = /^\/run\s+([\s\S]+)$/i.exec(content)?.[1];
   if ((!selectedModel && !literalCommand) || !invoke) { openSettings('providers'); toast('Connect a model first'); return; }
   compactPriorAgentTrace();
+  const previousRequest = messages.findLast((item) => item.role === 'user')?.content || '';
+  const useAgentTools = shouldUseAgentTools(content, previousRequest);
   if (!currentChatId && !incognitoChat) currentChatId = createId();
   messages.push({ role: 'user', content }); addMsg('user', content); input.value = ''; input.style.height = 'auto';
   saveCurrentChat();
@@ -1433,7 +1440,7 @@ async function sendMessage() {
   const generation = ++conversationGeneration;
   lastPointerFeedbackAt = -Infinity;
   const turnStartedAt = performance.now(); turnStats = { prompt: 0, gen: 0, generationSeconds: 0, requestSeconds: 0, rounds: 0, estimatedTokens: false, measuredRounds: 0 };
-  beginWorkEta(shouldUseAgentTools(content) ? 'agent' : 'chat', content);
+  beginWorkEta(useAgentTools ? 'agent' : 'chat', content);
   try {
     if (literalCommand) {
       const call = { id: createId(), function: { name: 'run_terminal', arguments: JSON.stringify({ command: literalCommand }) } };
@@ -1447,7 +1454,7 @@ async function sendMessage() {
       $('activityStatus').textContent = 'Terminal request finished';
       return;
     }
-    if (shouldUseAgentTools(content)) await runAgent(placeholder, generation);
+    if (useAgentTools) await runAgent(placeholder, generation, previousRequest);
     else await runDirectChat(placeholder, generation);
     if (generation === conversationGeneration) {
       const seconds = Math.max(0, (performance.now() - turnStartedAt) / 1000);
