@@ -47,7 +47,7 @@ use windows::Win32::{
             UIA_TogglePatternId,
         },
         Shell::ShellExecuteW,
-        WindowsAndMessaging::{GetAncestor, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, SW_RESTORE},
+        WindowsAndMessaging::{GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE},
         WindowsAndMessaging::{
             GetCursorPos, PeekMessageW, SetCursorPos, MSG, PM_REMOVE, SW_SHOWNORMAL, WM_HOTKEY,
         },
@@ -1008,7 +1008,7 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
     require_computer_control(state)?;
     show_pointer_feedback(app, state, x, y, "target");
     #[cfg(windows)]
-    move_visible_cursor(state, x, y)?;
+    move_visible_cursor(app, state, x, y)?;
     #[cfg(not(windows))]
     enigo
         .move_mouse(x, y, Coordinate::Abs)
@@ -1045,10 +1045,7 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
 }
 
 fn show_pointer_feedback(app: &AppHandle, state: &AgentState, x: i32, y: i32, phase: &str) {
-    let active = app.state::<MouseOverlayState>().0.lock()
-        .map(|overlay| overlay.active && overlay.turn_id == state.turn_id)
-        .unwrap_or(false);
-    let Some(window) = app.get_webview_window("mouse-activity-overlay").filter(|_| active) else {
+    let Some(window) = active_mouse_overlay(app, state) else {
         return;
     };
     let Some((left, top, width, height)) = Monitor::all().ok().and_then(|monitors| {
@@ -1077,15 +1074,27 @@ fn show_pointer_feedback(app: &AppHandle, state: &AgentState, x: i32, y: i32, ph
     }));
 }
 
+fn active_mouse_overlay(app: &AppHandle, state: &AgentState) -> Option<tauri::WebviewWindow> {
+    let active = app.state::<MouseOverlayState>().0.lock()
+        .map(|overlay| overlay.active && overlay.turn_id == state.turn_id)
+        .unwrap_or(false);
+    app.get_webview_window("mouse-activity-overlay").filter(|_| active)
+}
+
 #[cfg(windows)]
-fn move_visible_cursor(state: &AgentState, x: i32, y: i32) -> Result<(), String> {
+fn move_visible_cursor(app: &AppHandle, state: &AgentState, x: i32, y: i32) -> Result<(), String> {
     let mut start = POINT::default();
     unsafe { GetCursorPos(&mut start) }.map_err(|e| format!("Could not read the mouse position: {e}"))?;
     let mut previous = (start.x, start.y);
     if previous == (x, y) {
         return Ok(());
     }
-    const STEPS: i64 = 8;
+    let overlay = active_mouse_overlay(app, state).and_then(|window| {
+        let origin = window.inner_position().ok()?;
+        let size = window.inner_size().ok()?;
+        (size.width > 0 && size.height > 0).then_some((window, origin, size))
+    });
+    const STEPS: i64 = 12;
     for step in 1..=STEPS {
         require_computer_control(state)?;
         let mut cursor = POINT::default();
@@ -1101,8 +1110,15 @@ fn move_visible_cursor(state: &AgentState, x: i32, y: i32) -> Result<(), String>
         // Windows can clamp intermediate points that land between displays.
         unsafe { GetCursorPos(&mut cursor) }.map_err(|e| format!("Could not read the mouse position: {e}"))?;
         previous = (cursor.x, cursor.y);
+        if let Some((window, origin, size)) = &overlay {
+            let x = (f64::from(cursor.x) - f64::from(origin.x)) / f64::from(size.width);
+            let y = (f64::from(cursor.y) - f64::from(origin.y)) / f64::from(size.height);
+            if (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y) {
+                let _ = window.emit("mouse-overlay:motion", json!({ "x": x, "y": y }));
+            }
+        }
         if step < STEPS {
-            std::thread::sleep(std::time::Duration::from_millis(12));
+            std::thread::sleep(std::time::Duration::from_millis(28));
         }
     }
     Ok(())
@@ -1550,22 +1566,13 @@ fn click_accessible_element(
         if let Some(point) = target.filter(|_| !focus_only) {
             show_pointer_feedback(app, state, point.x, point.y, "target");
         }
-        if !focus_only {
-            if let Some(hwnd) = hwnd.filter(|handle| !handle.0.is_null()) {
-                if GetForegroundWindow() != hwnd {
-                    let _ = SetForegroundWindow(hwnd);
-                }
-                if GetForegroundWindow() == hwnd {
-                    if let Ok(rect) = element.CurrentBoundingRectangle() {
-                        let point = POINT { x: rect.left.midpoint(rect.right), y: rect.top.midpoint(rect.bottom) };
-                        if rect.right > rect.left && rect.bottom > rect.top
-                            && GetAncestor(WindowFromPoint(point), GA_ROOT) == hwnd
-                        {
-                            move_visible_cursor(state, point.x, point.y)?;
-                        }
-                    }
-                }
+        if let Some(point) = target.filter(|_| !focus_only) {
+            if let Some(hwnd) = hwnd.filter(|handle| !handle.0.is_null() && GetForegroundWindow() != *handle) {
+                let _ = SetForegroundWindow(hwnd);
             }
+            // This movement is feedback only. UI Automation performs activation on
+            // the exact control even when Windows refuses the foreground request.
+            move_visible_cursor(app, state, point.x, point.y)?;
         }
         require_computer_control(state)?;
         if let Ok(pattern) =

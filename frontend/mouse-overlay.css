@@ -68,3 +68,15 @@ kbd {
   border-width: 5px;
   background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
+
+#cursor-trace {
+  position: fixed;
+  width: 26px;
+  height: 26px;
+  transform: translate(-50%, -50%);
+  border: 3px solid var(--accent);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+  box-shadow: 0 0 0 2px #111, 0 0 12px #000;
+  pointer-events: none;
+}
