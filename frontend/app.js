@@ -1186,7 +1186,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       updateWorkEta();
       if (rounds > 0) await showDesktopStatus('Waiting for '+turnModel+' to review the last step', generation);
       if (generation !== conversationGeneration) return;
-      const roundCap = needsWebLookup ? 12 : 40; const atLimit = roundsWithoutProgress >= 3 || rounds >= roundCap;
+      for (const q of queuedMessages.splice(0)) { if (q.gen === generation) messages.push({ role: "user", content: q.text }); } const roundCap = needsWebLookup ? 12 : 40; const atLimit = roundsWithoutProgress >= 3 || rounds >= roundCap;
       const checkpoint = atLimit
         ? 'The tool budget is exhausted. Reply without tool calls. State what the observed results confirmed, the specific failure, and what remains. Do not assume completion.'
         : rounds >= 32 ? 'The tool budget is nearly exhausted. Use the next tool call for the remaining action or final verification. Reuse evidence already collected.'
@@ -1724,7 +1724,7 @@ function addMsg(role, text) {
   else bubble.textContent = text;
   scheduleWorkspaceBottomScroll(true); return wrapper;
 }
-async function sendMessage() {
+let nextSendShown = false; const queuedMessages = []; function queueMessage() { const input = $("prompt"); const text = input.value.trim(); if (!text) return; queuedMessages.push({ text, gen: conversationGeneration }); addMsg("user", text); if (activeAssistantPlaceholder) $("messages").append(activeAssistantPlaceholder); input.value = ""; input.style.height = "auto"; } async function sendMessage() {
   const input = $('prompt'); const content = input.value.trim(); if (!content || busy) return;
   const literalCommand = /^\/run\s+([\s\S]+)$/i.exec(content)?.[1];
   const directWeather = !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
@@ -1733,7 +1733,7 @@ async function sendMessage() {
   const previousRequest = messages.findLast((item) => item.role === 'user')?.content || '';
   const useAgentTools = shouldUseAgentTools(content, previousRequest);
   if (!currentChatId && !incognitoChat) currentChatId = createId();
-  messages.push({ role: 'user', content }); addMsg('user', content); input.value = ''; input.style.height = 'auto';
+  messages.push({ role: 'user', content }); if (nextSendShown) nextSendShown = false; else addMsg('user', content); input.value = ''; input.style.height = 'auto';
   saveCurrentChat();
   if (activePage !== 'chat') navigate('chat'); else navigate('chat');
   busy = true; renderHistory(); $('activityStatus').textContent = 'Starting ' + selectedModel + ' if idle…'; $('activityStatus').classList.add('working'); $('composerWrap').classList.add('is-working');
@@ -1791,7 +1791,7 @@ async function sendMessage() {
       } else {
         invoke('set_mouse_overlay', { active: false, action: '', accent: '', turnId: generation }).catch(() => {});
       }
-      busy = false; activeAssistantPlaceholder = null; setSendButtonWorking(false); saveCurrentChat();
+      busy = false; activeAssistantPlaceholder = null; setSendButtonWorking(false); saveCurrentChat(); const left = queuedMessages.filter((q) => q.gen === generation); queuedMessages.length = 0; if (left.length) { const joined = left.map((q) => q.text).join("\n\n"); setTimeout(() => { const box = $("prompt"); const draft = box.value; box.value = joined; nextSendShown = true; sendMessage(); box.value = draft; }, 100); }
     }
   }
 }
@@ -1987,7 +1987,7 @@ document.addEventListener('keydown', (event) => {
   const modifier = event.ctrlKey || event.metaKey;
   if (modifier && event.key.toLowerCase() === 'n') { event.preventDefault(); newChat(); return; }
   if (modifier && event.key === ',') { event.preventDefault(); openSettings('appearance'); return; }
-  if (event.target.id === 'prompt' && event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); sendMessage(); }
+  if (event.target.id === 'prompt' && event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (busy) queueMessage(); else sendMessage(); }
   if (event.key === 'Escape') { closeAppMenus(); closeSettings(); closeAccessMenu(); }
 });
 loadAppSettings();
