@@ -326,6 +326,11 @@ function isCurrentWeatherRequest(text) {
     && /\b(?:weather|forecast|temperature)\s+(?:in|for|at)\b|\b(?:today|right now|rn|currently|outside)\b/i.test(text)
     && !/\b(?:tomorrow|next|weekend|historical|yesterday|\d+[- ]day)\b/i.test(text);
 }
+function explicitWeatherPlace(text) {
+  const match = text.trim().match(/^(?:please\s+)?(?:(?:what(?:['’]?s|\s+is)\s+(?:the\s+)?)|(?:show me (?:the )?))?(?:current\s+)?(?:weather|forecast|temperature)\s+(?:in|for|at)\s+(.+?)\s*[?.!]*$/i);
+  const place = match?.[1].replace(/\s+(?:right now|rn|today|currently)$/i, '').trim();
+  return place && /^[\p{L}][\p{L}\p{M} .,'’-]{0,99}$/u.test(place) && !/\b(?:and|then|please)\b/i.test(place) ? place : '';
+}
 function isProcessListRequest(requestText) {
   return /\b(?:what\s+(?:process(?:es)?|programs?|apps?)\b.{0,50}\b(?:running|open|active)|what\s+am\s+i\s+running\b|what(?:'s|\s+is)\s+running\b.{0,40}\b(?:pc|computer|system)|(?:list|show|check|see|inspect)\b.{0,40}\b(?:running\s+)?(?:processes|programs|apps)|task\s+manager)\b/i.test(String(requestText || ''));
 }
@@ -1165,6 +1170,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   if (textOnlyScreenModels.has(screenModel)) messages[0].content += '\n\n' + textOnlyScreenRule;
   let turnToolGroup = null;
   let weather = null;
+  const directWeatherPlace = isWeatherRequest ? explicitWeatherPlace(currentRequest) : '';
   while (generation === conversationGeneration) {
     let response;
     try {
@@ -1177,7 +1183,12 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         ? 'The tool budget is exhausted. Reply without tool calls. State what the observed results confirmed, the specific failure, and what remains. Do not assume completion.'
         : rounds >= 32 ? 'The tool budget is nearly exhausted. Use the next tool call for the remaining action or final verification. Reuse evidence already collected.'
           : roundsWithoutProgress === 2 ? 'The last two tool rounds made no progress. Try one materially different approach, or report what you could not confirm.' : '';
-      response = await invoke('agent_chat', { endpoint, model: selectedModel, messages: recentAgentContext(turnStart, [retryMessage, checkpoint].filter(Boolean).join('\n\n')), generation: currentGenerationPayload(), turnId: generation, excludedTools, requireTool });
+      if (directWeatherPlace && rounds === 0) {
+        const tool_calls = [{ id: createId(), type: 'function', function: { name: 'get_weather', arguments: JSON.stringify({ place: directWeatherPlace }) } }];
+        response = { content: '', tool_calls, message: { role: 'assistant', content: '', tool_calls } };
+      } else {
+        response = await invoke('agent_chat', { endpoint, model: selectedModel, messages: recentAgentContext(turnStart, [retryMessage, checkpoint].filter(Boolean).join('\n\n')), generation: currentGenerationPayload(), turnId: generation, excludedTools, requireTool });
+      }
       retryMessage = '';
       requireTool = false;
     } catch (error) {
@@ -1206,7 +1217,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       throw error;
     }
     if (generation !== conversationGeneration) return;
-    recordTurnStats(response.stats, response.content);
+    if (response.stats) recordTurnStats(response.stats, response.content);
     const noProgress = (roundsWithoutProgress >= 3 || rounds >= 40) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
       if (needsWebLookup && !hasSearchResults) {
@@ -1371,10 +1382,15 @@ async function runAgent(placeholder, generation, previousRequest = '') {
           catch { /* Unstructured results cannot populate the weather card. */ }
         }
         messages.push({ role: 'tool', tool_call_id: call.id, content: String(decision.result) + toolErrorHint(decision.result) });
-        if (call.function.name === 'get_weather' && decision.approved && /No place matched/.test(decision.result)) {
-          const content = 'No place matched that name. What nearby city or more specific location should I use?';
-          toolGroup.summary.textContent = 'Location not found';
+        const placeNotFound = call.function.name === 'get_weather' && decision.approved && /No place matched/.test(decision.result);
+        if (call.function.name === 'get_weather' && (directWeatherPlace || placeNotFound)) {
+          const content = placeNotFound ? 'No place matched that name. What nearby city or more specific location should I use?'
+            : weather?.today ? `Current weather and today’s forecast for ${weather.place}.`
+              : decision.approved ? 'I couldn’t retrieve weather from Open-Meteo. The tool activity shows what failed.'
+                : 'Weather lookup was declined.';
+          toolGroup.summary.textContent = placeNotFound ? 'Location not found' : weather?.today ? 'Checked the weather' : decision.approved ? 'Weather lookup failed' : 'Action denied';
           placeholder.classList.remove('thinking', 'hide');
+          if (weather?.today) placeholder.querySelector('.bubble').weatherData = weather;
           setAssistantText(placeholder.querySelector('.bubble'), content);
           $('messages').append(placeholder);
           scheduleWorkspaceBottomScroll(true);
@@ -1671,7 +1687,8 @@ function addMsg(role, text) {
 async function sendMessage() {
   const input = $('prompt'); const content = input.value.trim(); if (!content || busy) return;
   const literalCommand = /^\/run\s+([\s\S]+)$/i.exec(content)?.[1];
-  if ((!selectedModel && !literalCommand) || !invoke) { openSettings('providers'); toast('Connect a model first'); return; }
+  const directWeather = !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
+  if ((!selectedModel && !literalCommand && !directWeather) || !invoke) { openSettings('providers'); toast('Connect a model first'); return; }
   compactPriorAgentTrace();
   const previousRequest = messages.findLast((item) => item.role === 'user')?.content || '';
   const useAgentTools = shouldUseAgentTools(content, previousRequest);
