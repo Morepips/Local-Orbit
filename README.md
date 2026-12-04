@@ -48,7 +48,7 @@ To build an installer, run `cargo tauri build`. The `run-local-orbit.cmd` script
 
 ## Privacy and security
 
-- Orbit sends model requests to the configured loopback endpoint. Background web research sends the search query to DuckDuckGo without opening a browser. Orbit omits raw search tool queries and results from saved history. User messages and final answers follow the chat history setting.
+- Orbit sends model requests to the configured loopback endpoint. Background web research uses DuckDuckGo or a user-configured local SearXNG service without opening a browser. Orbit omits raw search tool queries and results from saved history. User messages and final answers follow the chat history setting.
 - Raw screen captures and screenshot OCR go only to your local endpoint, stay in memory, and are stripped from saved history. Assistant replies may include text read from the screen.
 - Chat history stays on your device and can be deleted per chat or wiped in settings.
 - The frontend has no direct filesystem, shell, or mouse access. It goes through a small set of Rust commands.
