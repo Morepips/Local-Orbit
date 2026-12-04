@@ -1617,13 +1617,14 @@ function addCopyButton(container, text, label = 'Copy') {
   container.append(button); return button;
 }
 function appendInlineMarkdown(parent, source) {
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|_[^_]+_|https?:\/\/[^\s<]+)/g;
+  const pattern = /(\[[^\]\n]+\]\(https:\/\/[^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|_[^_]+_|https?:\/\/[^\s<]+)/g;
   let cursor = 0;
   for (const match of source.matchAll(pattern)) {
     if (match.index > cursor) parent.append(document.createTextNode(source.slice(cursor, match.index)));
     const token = match[0];
     let node;
-    if (token.startsWith('`')) { node = document.createElement('code'); node.textContent = token.slice(1, -1); }
+    if (token.startsWith('[')) { const close = token.indexOf(']('); node = document.createElement('a'); node.href = token.slice(close + 2, -1); node.target = '_blank'; node.rel = 'noopener noreferrer'; node.textContent = token.slice(1, close); }
+    else if (token.startsWith('`')) { node = document.createElement('code'); node.textContent = token.slice(1, -1); }
     else if (token.startsWith('**') || token.startsWith('__')) { node = document.createElement('strong'); node.textContent = token.slice(2, -2); }
     else if (token.startsWith('~~')) { node = document.createElement('del'); node.textContent = token.slice(2, -2); }
     else if (token.startsWith('*') || token.startsWith('_')) { node = document.createElement('em'); node.textContent = token.slice(1, -1); }
