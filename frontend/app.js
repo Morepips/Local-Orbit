@@ -18,6 +18,8 @@ function toolErrorHint(result) {
   if (/Cannot find path|PathNotFound|ItemNotFound/i.test(text)) return '\nHint: that path does not exist. List the parent folder first.';
   if (/timed out|timeout|Could not reach|HTTP 5\d\d/i.test(text)) return '\nHint: that source is slow or down. Try one different source, or answer from what you already have and say what you could not confirm.';
   if (/HTTP (403|404|429)/i.test(text)) return '\nHint: that page blocked or lost the request. Do not retry the same URL; try a different result or source.';
+  if (/HTML pages only/i.test(text)) return '\nHint: that link is a feed or file, not a web page. Do not retry it. Use an HTML page instead, for example https://doc.rust-lang.org/stable/releases.html for Rust releases, or search again.';
+  if (/temporarily blocked|blocked the automated lookup/i.test(text)) return '\nHint: the search provider is blocking lookups right now. Do not search again. Answer from the pages you already read, and say what you could not confirm.';
   if (/No place matched/i.test(text)) return '\nHint: ask the user for a nearby city or a more specific place name.';
   return '';
 }
@@ -1247,7 +1249,15 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         retryMessage = 'No tool ran. Use the appropriate tool now, or explain that the action could not be confirmed.';
         continue;
       }
-      const content = noProgress
+      let finalText = '';
+      if (noProgress && hasSuccessfulTool) {
+        try {
+          const last = await invoke('agent_chat', { endpoint: modelEndpoint, model: turnModel, messages: recentAgentContext(turnStart, 'No more tool calls are available. Answer the user now in plain text, using only the evidence already retrieved in this conversation. Say clearly what you could not confirm.'), generation: currentGenerationPayload(), turnId: generation, excludedTools: ['*'], requireTool: false });
+          finalText = String(last?.content || '').trim();
+        } catch { finalText = ''; }
+        if (generation !== conversationGeneration) return;
+      }
+      const content = finalText ? finalText : noProgress
         ? stallMessage(failedCalls, roundsWithoutProgress)
         : unsupportedClaim
           ? 'I could not confirm the action because no tool succeeded.'
