@@ -63,7 +63,7 @@ fn extract_page(url: &Url, html: &str) -> String {
     }).to_string()
 }
 
-pub fn read(raw: &str, check_running: impl Fn() -> Result<(), String>) -> Result<String, String> {
+fn read_hop(raw: &str, check_running: &impl Fn() -> Result<(), String>) -> Result<String, String> {
     let url = public_url(raw)?;
     let domain = url.host_str().ok_or("The URL needs a domain.")?;
     check_running()?;
@@ -82,12 +82,12 @@ pub fn read(raw: &str, check_running: impl Fn() -> Result<(), String>) -> Result
     }
     check_running()?;
     let bytes = tauri::async_runtime::block_on(async {
-        let client = Client::builder().no_proxy().redirect(Policy::none())
+        let client = Client::builder().user_agent(concat!("Orbit/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Morepips/Local-Orbit)")).no_proxy().redirect(Policy::none())
             .resolve_to_addrs(domain, &public_addresses).timeout(Duration::from_secs(10)).build()
             .map_err(|_| "Could not initialize the isolated page reader.")?;
         let mut response = client.get(url.clone()).send().await
             .map_err(|_| "Could not read the public page.")?;
-        if !response.status().is_success() {
+        if response.status().is_redirection() { if let Some(next) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).and_then(|v| url.join(v).ok()) { return Err(format!("{REDIRECT}{next}")); } } if !response.status().is_success() {
             return Err(format!("The page returned HTTP {}. Redirects are not followed.", response.status().as_u16()));
         }
         let is_html = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok())
@@ -109,7 +109,7 @@ pub fn read(raw: &str, check_running: impl Fn() -> Result<(), String>) -> Result
     Ok(extract_page(&url, &String::from_utf8_lossy(&bytes)))
 }
 
-#[cfg(test)]
+const REDIRECT: &str = "redirect:"; pub fn read(raw: &str, check_running: impl Fn() -> Result<(), String>) -> Result<String, String> { let mut target = raw.to_string(); for _ in 0..4 { match read_hop(&target, &check_running) { Err(e) if e.starts_with(REDIRECT) => target = e[REDIRECT.len()..].to_string(), other => return other } } Err("The page redirected too many times.".into()) } #[cfg(test)]
 mod tests {
     use super::*;
 
