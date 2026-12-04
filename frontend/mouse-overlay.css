@@ -27,7 +27,18 @@ html, body {
   box-shadow: 0 3px 12px #0004;
 }
 
-.activity-mark { width: 17px; height: 17px; flex: none; }
+.activity-mark {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  border: 2px solid #ffffff38;
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: orbit-progress 850ms linear infinite;
+}
+.activity-mark.paused { animation-play-state: paused; }
+@keyframes orbit-progress { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .activity-mark { animation: none; } }
 #action { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 kbd {

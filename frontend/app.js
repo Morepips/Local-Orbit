@@ -67,6 +67,7 @@ let savedAccessPreference = 'ask';
 let desktopEnabled = false;
 let activeAssistantPlaceholder = null;
 let mouseOverlayToken = 0;
+let desktopOverlayTurn = null;
 let lastPointerFeedbackAt = -Infinity;
 const textOnlyScreenModels = new Set();
 let turnStats = { prompt: 0, gen: 0, generationSeconds: 0, requestSeconds: 0, rounds: 0, estimatedTokens: false, measuredRounds: 0 };
@@ -774,25 +775,51 @@ function createToolCard(call, needsApproval, container = null) {
   card.append(title, body);
   (container || $('messages')).append(card); scheduleWorkspaceBottomScroll(true);
   return card;
-}async function executeToolCall(call, card, approved, generation = conversationGeneration, observeAfterAction = true) {
+}
+async function showDesktopStatus(action, generation, start = false) {
+  if (generation !== conversationGeneration || (!start && desktopOverlayTurn !== generation)) return;
+  desktopOverlayTurn = generation;
+  const accent = getComputedStyle(document.body).getPropertyValue('--accent').trim();
+  await invoke('set_mouse_overlay', { active: true, action, accent, turnId: generation })
+    .catch((error) => addActivity('Desktop indicator could not be updated: ' + String(error)));
+}
+function desktopActionLabel(call) {
+  const name = call.function.name;
+  const args = JSON.parse(call.function.arguments || '{}');
+  const brief = (value) => typeof value === 'string' ? value.trim().slice(0, 48) : '';
+  const label = brief(args.name);
+  const window = brief(args.window_title || args.app);
+  switch (name) {
+    case 'focus_app': return window ? 'Opening or focusing ' + window : 'Opening or focusing app';
+    case 'click_element':
+    case 'click_ui_element': return label ? 'Finding and clicking '+label : 'Finding and clicking a control';
+    case 'inspect_desktop':
+    case 'list_elements': return window ? 'Reading controls in '+window : 'Reading desktop controls';
+    case 'move_mouse': return 'Moving the mouse';
+    case 'click_mouse': return 'Moving the mouse to click';
+    case 'capture_screen': return 'Capturing the screen';
+    case 'scroll_mouse': return 'Scrolling';
+    case 'type_text': return 'Entering text';
+    case 'press_key': return brief(args.key) ? 'Pressing '+brief(args.key) : 'Pressing a key';
+    case 'hotkey': return 'Sending a keyboard shortcut';
+    default: return toolTitle(call).title;
+  }
+}
+async function executeToolCall(call, card, approved, generation = conversationGeneration, observeAfterAction = true) {
   const content = card.querySelector('.tool-activity-body') || card;
   const desktopAction = ['open_youtube', 'focus_app', 'click_element', 'list_elements', 'move_mouse', 'click_mouse', 'scroll_mouse', 'type_text', 'press_key', 'hotkey', 'click_ui_element'].includes(call.function.name);
   const screenReadAction = ['capture_screen', 'inspect_desktop'].includes(call.function.name);
   const visualAction = ['capture_screen', 'inspect_desktop', 'focus_app', 'click_element', 'click_ui_element', 'move_mouse', 'click_mouse', 'scroll_mouse', 'type_text', 'press_key', 'hotkey'].includes(call.function.name);
   const verifyMouseAction = observeAfterAction && ['click_mouse', 'scroll_mouse'].includes(call.function.name);
   if (visualAction) mouseOverlayToken += 1;
-  const mouseOverlayAccent = getComputedStyle(document.body).getPropertyValue('--accent').trim();
-  const mouseOverlayLabel = ({ focus_app: 'Focusing app', click_element: 'Clicking a control', move_mouse: 'Moving pointer', click_mouse: 'Clicking on desktop', scroll_mouse: 'Scrolling desktop', capture_screen: 'Reading screen', inspect_desktop: 'Inspecting screen controls', list_elements: 'Inspecting app controls', click_ui_element: 'Using screen controls', type_text: 'Typing on screen', press_key: 'Using keyboard', hotkey: 'Using keyboard' })[call.function.name] || 'Using desktop';
-  let overlayVisible = false;
   const setStatus = (text, failed = false) => {
     const state = card.querySelector('.tool-activity-status');
     if (state) state.textContent = text;
     if (failed) { card.open = true; card.classList.add('failed'); }
   };
   try {
-    if (visualAction) {
-      await invoke('set_mouse_overlay', { active: true, action: mouseOverlayLabel, accent: mouseOverlayAccent, turnId: generation }).catch((error) => addActivity('Mouse indicator could not be shown: ' + String(error)));
-      overlayVisible = true;
+    if (visualAction || desktopOverlayTurn === generation) {
+      await showDesktopStatus(desktopActionLabel(call), generation, visualAction);
     }
     if (generation !== conversationGeneration) return 'Stopped by user before the action.';
     const result = desktopAction || screenReadAction
@@ -826,6 +853,7 @@ function createToolCard(call, needsApproval, container = null) {
       try {
         if (call.function.name === 'click_mouse') await new Promise((resolve) => setTimeout(resolve, 320));
         if (generation !== conversationGeneration) return 'Stopped by user before verification.';
+        await showDesktopStatus('Checking the screen after the action', generation);
         const capture = await invokeWithTimeout('capture_screen', { turnId: generation });
       if (generation !== conversationGeneration) return 'Stopped by user before verification completed.';
         const image = document.createElement('img'); image.className = 'tool-screen-image'; image.alt = 'Screen after desktop action'; image.src = capture.data_url; content.append(image);
@@ -850,12 +878,9 @@ function createToolCard(call, needsApproval, container = null) {
     addActivity('Tool failed: ' + String(error));
     if (desktopAction && /timed out after/.test(String(error))) pauseForUncertainDesktopAction(activeAssistantPlaceholder, error);
     return result;
-  } finally {
-    if (overlayVisible && generation === conversationGeneration && busy) {
-      await invoke('set_mouse_overlay', { active: true, action: 'Choosing the next step', accent: mouseOverlayAccent, turnId: generation }).catch(() => {});
-    }
   }
-}function appendFreshScreenContext(call, capture, toolResult, note, includeImage) {
+}
+function appendFreshScreenContext(call, capture, toolResult, note, includeImage) {
   messages.push({ role: 'tool', tool_call_id: call.id, content: toolResult });
   for (const item of messages) {
     if (item.role === 'user' && Array.isArray(item.content)) {
@@ -879,6 +904,7 @@ function requestToolApproval(call, container = null, generation = conversationGe
     pendingApproval = { call, resolve, card, generation };
     workEtaActivity = 'Waiting for approval · ' + display.title;
     $('activityStatus').textContent = workEtaActivity;
+    showDesktopStatus('Waiting for approval · ' + display.title, generation);
     addActivity('Waiting for your approval: ' + display.title);
   });
 }
@@ -974,10 +1000,7 @@ async function runAgent(placeholder, generation) {
   const needsWebLookup = requestNeedsWebLookup(currentRequest);
   const needsDesktop = !needsWebLookup && requestNeedsDesktopTools(currentRequest);
   if (needsDesktop && !isProcessRequest && !isMusicRequest && desktopEnabled) {
-    const accent = getComputedStyle(document.body).getPropertyValue('--accent').trim();
-    await invoke('set_mouse_overlay', {
-      active: true, action: 'Planning desktop steps', accent, turnId: generation,
-    }).catch((error) => addActivity('Mouse indicator could not be shown: ' + String(error)));
+    await showDesktopStatus('Waiting for '+selectedModel+' to plan the first step', generation, true);
     if (generation !== conversationGeneration) return;
   }
   const rules = [
@@ -1016,8 +1039,10 @@ async function runAgent(placeholder, generation) {
   while (generation === conversationGeneration) {
     let response;
     try {
-      workEtaActivity = 'Thinking';
+      workEtaActivity = 'Waiting for '+selectedModel;
       updateWorkEta();
+      if (rounds > 0) await showDesktopStatus('Waiting for '+selectedModel+' to review the last step', generation);
+      if (generation !== conversationGeneration) return;
       const atLimit = roundsWithoutProgress >= 3 || rounds >= 18;
       const checkpoint = atLimit
         ? 'The tool budget is exhausted. Reply without tool calls. State what the observed results confirmed, the specific failure, and what remains. Do not assume completion.'

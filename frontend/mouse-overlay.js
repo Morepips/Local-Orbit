@@ -33,7 +33,9 @@ function renderOverlay(state) {
   if (typeof state.accent === 'string' && /^#[0-9a-f]{3,8}$/i.test(state.accent)) {
     document.documentElement.style.setProperty('--accent', state.accent);
   }
-  document.getElementById('action').textContent = state.action || 'Working on your desktop';
+  const action = state.action || 'Working on your desktop';
+  document.getElementById('action').textContent = action;
+  document.querySelector('.activity-mark').classList.toggle('paused', action.startsWith('Waiting for approval'));
 }
 if (overlayApi?.event?.listen && overlayApi?.core?.invoke) {
   overlayApi.event.listen('mouse-overlay:update', (event) => renderOverlay(event.payload));
