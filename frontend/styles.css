@@ -574,3 +574,7 @@ body[data-theme="paper"][data-color-scheme="light"] {
 
 .composer .effort-picker{min-width:0;max-width:132px;text-overflow:ellipsis}
 @media(max-width:640px){.composer .effort-picker{max-width:88px}.composer .tools{display:flex;flex-wrap:wrap;justify-content:flex-end}.composer .mode{display:none}.composer .access-control{margin-right:auto}}
+
+/* Keep the title on one line when the window is narrow. */
+.app>.topbar .crumb{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.titlebar-nav,.app-menubar,.window-controls{flex:0 0 auto}
