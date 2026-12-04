@@ -2845,7 +2845,7 @@ if ($exact.Count -eq 1) {{
                     cut -= 1;
                 }
                 content.truncate(cut);
-                content.push_str("\n[truncated at 48 KB]");
+                content.push_str(&format!("\n[truncated at {} KB]", MAX_TOOL_OUTPUT / 1024));
             }
             Ok(content)
         }
@@ -2903,7 +2903,8 @@ if ($exact.Count -eq 1) {{
             if wait_tool::wait_for_window_or_control(name, seconds)? {
                 Ok(format!("Found a window matching \"{name}\"."))
             } else {
-                Ok(format!("No window matching \"{name}\" appeared within {seconds} seconds."))
+                let unit = if seconds == 1 { "second" } else { "seconds" };
+                Ok(format!("No window matching \"{name}\" appeared within {seconds} {unit}."))
             }
         }
         "find_files" => {
