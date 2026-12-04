@@ -303,6 +303,10 @@ function requestNeedsWebLookup(text, previousRequest = '') {
         || /\b(?:today|tonight|latest|current(?:ly)?|this (?:week|month|season|year)|right now|newest|up[- ]to[- ]date)\b/i.test(text)
           && /\b(?:weather|headlines|scores?|standings|schedules?|market|news|forecast|versions?|releases?|prices?|rankings?|rosters?|rates?|laws?|rules?|requirements?|guidelines?|officeholders?|president|prime minister|ceo)\b/i.test(text)) return true;
   }
+  const officialSource = /\bofficial\s+(?:release\s+notes?|docs?|documentation|change\s?log|announcements?|blog|sources?|sites?|websites?)\b/i;
+  const versionedProduct = /\b(?:rust|cargo|python|node(?:\.?js)?|typescript|golang|java|kotlin|swift|ruby|php|docker|kubernetes|tauri|deno|bun|react|vue|angular|django|linux|android|chrome|firefox)\s+v?\d+(?:\.\d+){1,2}\b/i;
+  const asksWhatChanged = /\b(?:changes?|changelog|what(?:'s|\s+is|\s+was)\s+new|new features?|released?|release notes?|stabili[sz]ed|deprecated|breaking|added|removed|fixed)\b/i;
+  if (officialSource.test(text) || (versionedProduct.test(text) && asksWhatChanged.test(text))) return true;
   const sportsContext = /\b(?:fantasy|NFL|MLB|NBA|NHL|wide receivers?|quarterbacks?|running backs?|tight ends?)\b/i;
   const datedSportsRequest = /\b(?:20\d{2}(?:\s*[-–—/]\s*(?:20)?\d{2})?|this (?:week|season|year)|next (?:week|season|year)|week\s+\d+|latest|current(?:ly)?)\b/i;
   const shortFollowUp = /^(?:(?:no|actually|what about|how about|i mean|for)\s*[,.:]?\s*)*(?:the\s+)?(?:20\d{2}(?:\s*[-–—/]\s*(?:20)?\d{2})?|(?:this|next|last)\s+(?:week|season|year)|week\s+\d+|latest|current)(?:\s+season|\s+rankings?)?[.!?\s]*$/i;
