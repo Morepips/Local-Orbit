@@ -52,7 +52,7 @@ use windows::Win32::{
             UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
         },
         Shell::ShellExecuteW,
-        WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GetWindowTextW, IsIconic, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, SW_RESTORE},
+        WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE},
         WindowsAndMessaging::{
             GetCursorPos, PeekMessageW, SetCursorPos, MSG, PM_REMOVE, SW_SHOWNORMAL, WM_HOTKEY,
         },

@@ -31,7 +31,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: Orbit ${{ github.ref_name }}
           releaseDraft: true
-          uploadUpdaterJson: true
+          includeUpdaterJson: true
       - name: Publish and retire superseded downloads
         env:
           GH_TOKEN: ${{ github.token }}
