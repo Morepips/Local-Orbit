@@ -2294,7 +2294,6 @@ fn relevant_tool_definitions(messages: &[Value]) -> Vec<Value> {
             "open_youtube" | "open_spotify" => music,
             "run_terminal" => true,
             "run_shell" => cfg!(windows),
-            "read_public_page" => request.contains("https://") || ["search", "look up", "browse", "research", "website", "documentation", "browser", "web page"].iter().any(|term| request.contains(term)),
             "focus_app" | "list_elements" | "click_element" | "inspect_desktop" | "click_ui_element" => desktop && cfg!(windows),
             "capture_screen" | "move_mouse" | "click_mouse" | "scroll_mouse" | "type_text" | "press_key" | "hotkey" => desktop,
             _ => true,
