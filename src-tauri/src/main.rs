@@ -2,6 +2,7 @@
 
 mod tools;
 mod public_page;
+mod shell_tool;
 
 use base64::Engine as _;
 #[cfg(not(windows))]
@@ -59,7 +60,7 @@ use windows::Win32::{
 };
 
 const MAX_FILE_BYTES: u64 = 512 * 1024;
-const MAX_TOOL_OUTPUT: usize = 48 * 1024;
+const MAX_TOOL_OUTPUT: usize = 12 * 1024;
 
 fn set_orbit_window_icon(window: &tauri::WebviewWindow) -> Result<(), String> {
     let icon = tauri::image::Image::new(include_bytes!("../icons/window-icon.rgba"), 128, 128);
@@ -2260,6 +2261,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"wait_for_window","description":"Wait until a window whose title contains the given text appears, up to a timeout in seconds (default 10, max 30). Use it after opening an app and before typing or clicking. Returns whether it appeared.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"timeout_secs":{"type":"integer","minimum":1,"maximum":30}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"find_files","description":"Search a folder and its subfolders by part of a file name, by text inside files, or both. Returns up to 50 matches. Use the narrowest folder that fits.","parameters":{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string","maxLength":120},"text":{"type":"string","maxLength":200}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"run_terminal","description":"Run a command in the current operating system's shell as the current user. The default working directory is the user's home folder. Commands may access files outside any project and use the network. Choose a short, precise command when it is the quickest reliable route. The user reviews each command unless Full access is active.","parameters":{"type":"object","properties":{"command":{"type":"string"},"working_directory":{"type":"string"}},"required":["command"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"run_shell","description":"Run a command in a persistent PowerShell session that keeps its working directory, variables, and environment between calls. Pass PowerShell code directly. A timeout discards the session. Set reset to true to start fresh before running the command. The user reviews each call unless Full access is active.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30},"reset":{"type":"boolean","default":false}},"required":["command"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"capture_screen","description":"Read a display, or only one app window when window_title is set. Prefer window_title when the task is about one app. Set text_only for text, labels or explicit coordinates to skip image processing when OCR succeeds. Omit it for visual layout, icons, or ambiguous controls. To read small text or tiny icons, set region to [x, y, width, height] in the preview coordinates of the full screenshot, or of that window's screenshot when window_title is also set: you get that area at full detail with a new capture_id, and clicks use the zoomed image coordinates.","parameters":{"type":"object","properties":{"monitor_id":{"type":"integer"},"window_title":{"type":"string"},"text_only":{"type":"boolean"},"region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
@@ -2291,6 +2293,7 @@ fn relevant_tool_definitions(messages: &[Value]) -> Vec<Value> {
         match name {
             "open_youtube" | "open_spotify" => music,
             "run_terminal" => true,
+            "run_shell" => cfg!(windows),
             "read_public_page" => request.contains("https://") || ["search", "look up", "browse", "research", "website", "documentation", "browser", "web page"].iter().any(|term| request.contains(term)),
             "focus_app" | "list_elements" | "click_element" | "inspect_desktop" | "click_ui_element" => desktop && cfg!(windows),
             "capture_screen" | "move_mouse" | "click_mouse" | "scroll_mouse" | "type_text" | "press_key" | "hotkey" => desktop,
@@ -2918,6 +2921,21 @@ if ($exact.Count -eq 1) {{
                 args.get("text").and_then(Value::as_str),
                 &|| state.require_running_turn(),
             )
+        }
+        "run_shell" if cfg!(windows) => {
+            let command = args.get("command").and_then(Value::as_str)
+                .ok_or("A PowerShell command is required.")?;
+            let timeout_secs = match args.get("timeout_secs") {
+                None => 30,
+                Some(value) => value.as_u64().filter(|seconds| (1..=300).contains(seconds))
+                    .ok_or("PowerShell timeout must be an integer from 1 to 300 seconds.")?,
+            };
+            let reset = match args.get("reset") {
+                None => false,
+                Some(value) => value.as_bool().ok_or("PowerShell reset must be a boolean.")?,
+            };
+            state.require_running_turn()?;
+            shell_tool::run(command, timeout_secs, reset)
         }
         "run_terminal" => {
             let command = args
