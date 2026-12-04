@@ -284,13 +284,17 @@ function isGeneralFantasyRanking(text) {
 function isLocalInformationRequest(text) {
   return /\b(?:on (?:my|this) (?:pc|computer|device|machine)|my (?:files?|folders?|computer|pc|installed|local)|locally installed|installed (?:on|locally)|(?:driver|app|software) version (?:on|installed))\b/i.test(text);
 }
+function forbidsWebLookup(text) {
+  return /\b(?:no (?:web (?:search|lookup)|internet)|(?:do not|don't|without)\s+(?:browse|search(?:ing)? (?:the )?web|us(?:e|ing) (?:the )?(?:web|internet|browser)))\b/i.test(text);
+}
 function requestNeedsWebLookup(text, previousRequest = '') {
-  if (/\b(?:do not|don't|without)\s+(?:browse|search(?:ing)? (?:the )?web|use(?:ing)? (?:the )?(?:web|internet|browser))\b/i.test(text)) return false;
-  if (/\b(?:browse|search|look up)\s+(?:on\s+)?(?:the\s+)?(?:web|internet|online)\b/i.test(text)) return true;
+  if (forbidsWebLookup(text)) return false;
+  if (/\b(?:browse|search|look up)\s+(?:on\s+)?(?:the\s+)?(?:web|internet|online)\b|\blook up .+\bonline\b/i.test(text)) return true;
   if (isLocalInformationRequest(text) || isProcessListRequest(text)
       || /^(?:please\s+)?(?:open|install|download|run|launch|save|export|send|post|edit|delete|update|play)\b/i.test(text)) return false;
   if (!/^(?:what (?:is|are)|explain|define)\s+(?:a |an |the )?(?:stock price|exchange rates?|injury report|weather forecast|software versions?|release notes)\s*(?:\?|$)/i.test(text)) {
     if (/\b(?:weather (?:forecast|in|for)|live scores?|breaking news|exchange rate (?:for|between)|stock price|injury reports?)\b/i.test(text)
+        || /\bwho\s+(?:is|are)\s+(?:the\s+)?(?:current\s+)?(?:president|prime minister|ceo)\s+of\b/i.test(text)
         || /\b(?:today|tonight|latest|current(?:ly)?|this (?:week|month|season|year)|right now|newest|up[- ]to[- ]date)\b/i.test(text)
           && /\b(?:weather|headlines|scores?|standings|schedules?|market|news|forecast|versions?|releases?|prices?|rankings?|rosters?|rates?|laws?|rules?|requirements?|guidelines?|officeholders?|president|prime minister|ceo)\b/i.test(text)) return true;
   }
@@ -309,6 +313,8 @@ function shouldUseAgentTools(requestText, previousRequest = '') {
   if (isGeneralFantasyRanking(text)) return false;
   if (!text) return false;
   if (/^(?:(?:hey|hi|hello|yo|thanks|thank you|good morning|good evening|what's up|how are you)(?:[,!. ]+(?:orbit|there|again))?)[!?.\s]*$/i.test(text)) return false;
+  if (/^(?:please\s+)?(?:define\b|explain\s+(?:what|why|how)\b|what (?:is|are)\b)/i.test(text)
+      && !/\b(?:my|this|that|these|here|file|folder|screen|screenshot|installed|running|attached|look up|search|browse|verify)\b|https?:\/\/|\b[a-z]:[\\/]|\b[\w-]+\.(?:txt|json|js|ts|py|rs|ps1|md|csv|toml|ya?ml)\b/i.test(text)) return false;
   return true;
 }
 function isProcessListRequest(requestText) {
@@ -1085,9 +1091,10 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   }
   const isProcessRequest = isProcessListRequest(currentRequest);
   const isMusicRequest = /\b(play|listen|song|music|track)\b/i.test(currentRequest);
-  const needsWebLookup = requestNeedsWebLookup(currentRequest, previousRequest);
-  const needsDesktop = !needsWebLookup && requestNeedsDesktopTools(currentRequest);
   const excludedTools = excludedTaskTools(currentRequest);
+  if (forbidsWebLookup(currentRequest)) excludedTools.push('search_web', 'read_public_page');
+  const needsWebLookup = !excludedTools.includes('search_web') && requestNeedsWebLookup(currentRequest, previousRequest);
+  const needsDesktop = !needsWebLookup && requestNeedsDesktopTools(currentRequest);
   if (needsDesktop && !isProcessRequest && !isMusicRequest && desktopEnabled) {
     await showDesktopStatus('Waiting for '+selectedModel+' to plan the first step', generation, true);
     if (generation !== conversationGeneration) return;
@@ -1131,6 +1138,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   let hasToolActivity = false;
   let hasSearchResults = false;
   let groundingRetried = false;
+  let webLookupRetried = false;
   let modelFormatRetried = false;
   let requireTool = false;
   let retryMessage = '';
@@ -1186,7 +1194,15 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     recordTurnStats(response.stats, response.content);
     const noProgress = (roundsWithoutProgress >= 3 || rounds >= 40) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
-      if (needsWebLookup && !hasSearchResults) return showLookupUnavailable(placeholder);
+      if (needsWebLookup && !hasSearchResults) {
+        if (!hasToolActivity && !webLookupRetried) {
+          webLookupRetried = true;
+          requireTool = true;
+          retryMessage = 'Call search_web now. This question needs current public evidence.';
+          continue;
+        }
+        return showLookupUnavailable(placeholder);
+      }
       const protocolOnly = !response.content?.trim() || /^\s*<\|[a-z_]+(?:\|>|>)/i.test(response.content || '');
       if (protocolOnly && !modelFormatRetried) {
         modelFormatRetried = true;
@@ -1241,7 +1257,8 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         previousToolSucceeded = false;
         continue;
       }
-      if (needsWebLookup && call.function.name !== 'search_web') {
+      if (needsWebLookup && call.function.name !== 'search_web'
+          && !(hasSearchResults && call.function.name === 'read_public_page')) {
         messages.push({ role: 'tool', tool_call_id: call.id, content: 'Use search_web for this background lookup.' });
         continue;
       }
