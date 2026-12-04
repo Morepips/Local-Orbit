@@ -309,16 +309,7 @@ function shouldUseAgentTools(requestText, previousRequest = '') {
   if (isGeneralFantasyRanking(text)) return false;
   if (!text) return false;
   if (/^(?:(?:hey|hi|hello|yo|thanks|thank you|good morning|good evening|what's up|how are you)(?:[,!. ]+(?:orbit|there|again))?)[!?.\s]*$/i.test(text)) return false;
-  return true; // Orbit: always offer tools
-  const conversationalLead = /^(?:what|why|when|where|who|which|how|is|are|am|do|does|did|can|could|would|should|tell me|explain|describe|compare|recommend|help me understand)\b/i.test(text);
-  const asksForAction = /^(?:please\s+)?(?:do|make|create|edit|write|save|delete|remove|open|launch|start|stop|click|type|press|scroll|run|execute|build|compile|install|download|move|copy|rename|organize|inspect|search|find|read|list|schedule|send|play|watch|capture|switch|connect|check|verify|configure|set up|fix|update|change|set)\b|^(?:can|could|would|will)\s+(?:you|we)\s+(?:please\s+)?(?:do|make|create|edit|write|save|delete|remove|open|launch|start|stop|click|type|press|scroll|run|execute|build|install|download|move|copy|rename|organize|inspect|search|find|read|list|schedule|send|play|watch|capture|switch|connect|check|verify|configure|fix|update|change|set)\b|^(?:i want you to|i need you to|help me (?:to |with |fix|make|build|set up|install|configure))\b/i.test(text);
-  if (asksForAction) return true;
-  if (!conversationalLead) {
-    return requestNeedsDesktopTools(text)
-      || /\b(?:terminal|powershell|files?|folders?|download|downlaod|install|commands?|codebase)\b/i.test(text)
-      || /^(?:yes[,\s]+)?(?:go ahead|do it|try again|retry)[.!\s]*$/i.test(text);
-  }
-  return false;
+  return true;
 }
 function isProcessListRequest(requestText) {
   return /\b(?:what\s+(?:process(?:es)?|programs?|apps?)\b.{0,50}\b(?:running|open|active)|what\s+am\s+i\s+running\b|what(?:'s|\s+is)\s+running\b.{0,40}\b(?:pc|computer|system)|(?:list|show|check|see|inspect)\b.{0,40}\b(?:running\s+)?(?:processes|programs|apps)|task\s+manager)\b/i.test(String(requestText || ''));
@@ -1112,7 +1103,8 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     rules.push('Work in small steps: act, check the result, then continue. If a step fails, try a different approach. When the task is about one app, call capture_screen with window_title so only that window is read. Prefer text over images: inspect_desktop and OCR first, zoom with a capture_screen region for small details, and request a full image last, because images are slow and use a lot of context on local models. Send independent steps together in one turn to save round trips. Say a task is done only after a tool result shows it; otherwise say what you could not confirm. Even in Full access, ask the user in chat before deleting, overwriting, sending, buying, or installing anything, and never run destructive commands without that confirmation.');
     if (!excludedTools.includes('run_terminal')) rules.push('Terminal and GUI work together, so pick the fastest route for each step. Use run_terminal for anything a command can do reliably: launch an app or URL with Start-Process, open a file or folder, put long text on the clipboard with Set-Clipboard and then press ctrl+v instead of typing it, check whether a process or window exists, or change a setting. Use the GUI tools for anything that needs a visible app, and verify by command when you can.');
   }
-  if (!needsWebLookup && !excludedTools.includes('edit_file')) rules.push('For files, use find_files to locate them and edit_file to change part of an existing file. Use write_file for new files or full rewrites.');
+  if (!excludedTools.includes('run_shell')) rules.push('For PowerShell commands that share a directory, variables, or environment, use run_shell across calls. Pass PowerShell code directly and keep reset false while you need the state. A timeout discards the session. Use run_terminal for a standalone command with an explicit working_directory. Both tools already run PowerShell on Windows. To run a local .ps1 test script, use the call operator with a quoted path, for example: & \'C:\\project\\test.ps1\'.');
+  if (!needsWebLookup && !excludedTools.includes('edit_file')) rules.push('For code changes, inspect the exact file first. Use find_files only if you need to locate it. Before calling edit_file, copy the exact old text from read_file. If matching fails, reread the file before retrying. Use write_file for new files or full rewrites. Run the smallest relevant test yourself and report its result.');
   if (needsWebLookup) rules.push(
     'Use search_web for current public information. Keep private information out of search queries. Today is ' + new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) + ' on the user’s device.',
     statisticsGuidance,
@@ -1142,6 +1134,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   let roundsWithoutProgress = 0;
   let rounds = 0;
   const failedCalls = new Set();
+  const failedShellCommands = new Set();
   const screenModel = JSON.stringify([endpoint, selectedModel]);
   const textOnlyScreenRule = 'The current endpoint rejected desktop images. Use inspect_desktop and screenshot OCR to read visible text. Click from OCR only if it clearly identifies the intended control. If neither can expose the target, explain what is blocked.';
   if (textOnlyScreenModels.has(screenModel)) messages[0].content += '\n\n' + textOnlyScreenRule;
@@ -1191,10 +1184,10 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     const noProgress = (roundsWithoutProgress >= 3 || rounds >= 40) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
       if (needsWebLookup && !hasSearchResults) return showLookupUnavailable(placeholder);
-      const protocolOnly = !response.content?.trim() || /^(?:\s*<\|[a-z_]+\|?>\s*)+$/i.test(response.content || '');
-      if (needsDesktop && protocolOnly && !modelFormatRetried) {
+      const protocolOnly = !response.content?.trim() || /^\s*<\|[a-z_]+(?:\|>|>)/i.test(response.content || '');
+      if (protocolOnly && !modelFormatRetried) {
         modelFormatRetried = true;
-        retryMessage = 'Your reply contained only internal formatting. Check the last tool result and either continue with a valid tool call or report the observed outcome in plain text.';
+        retryMessage = 'Your reply contained only internal formatting. Continue any unfinished work with the next valid tool call. When the task is finished, report the observed result in plain text.';
         continue;
       }
       const unsupportedClaim = !hasToolActivity && (requestNeedsToolEvidence(currentRequest)
@@ -1312,7 +1305,13 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       }
       if (!previousToolSucceeded) {
         failedCalls.add(fingerprint);
+        if (decision.approved && isShellTool(call.function.name)) failedShellCommands.add(fingerprint);
         if (isShellTool(call.function.name)) terminalFailed = true;
+      }
+      if (previousToolSucceeded && ['edit_file', 'write_file'].includes(call.function.name)) {
+        // A source change can make the exact same test command succeed.
+        for (const failedCommand of failedShellCommands) failedCalls.delete(failedCommand);
+        failedShellCommands.clear();
       }
       if (String(decision.result).startsWith('__LOCAL_ORBIT_VERIFY__')) {
         const verified = JSON.parse(String(decision.result).slice('__LOCAL_ORBIT_VERIFY__'.length));

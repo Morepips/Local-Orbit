@@ -2935,7 +2935,11 @@ if ($exact.Count -eq 1) {{
                 Some(value) => value.as_bool().ok_or("PowerShell reset must be a boolean.")?,
             };
             state.require_running_turn()?;
-            shell_tool::run(command, timeout_secs, reset)
+            let output = shell_tool::run(command, timeout_secs, reset)?;
+            match output.lines().last() {
+                Some(line) if line.starts_with("Exit code: ") && line != "Exit code: 0" => Err(output),
+                _ => Ok(output),
+            }
         }
         "run_terminal" => {
             let command = args
