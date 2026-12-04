@@ -28,13 +28,11 @@ html, body {
 }
 
 .activity-mark {
-  width: 17px;
-  height: 17px;
+  width: 18px;
+  height: 18px;
   flex: none;
-  border: 2px solid #ffffff38;
-  border-top-color: var(--accent);
-  border-radius: 50%;
-  animation: orbit-progress 850ms linear infinite;
+  background: url("./brand-mark.svg") center / contain no-repeat;
+  animation: orbit-progress 1.4s linear infinite;
 }
 .activity-mark.paused { animation-play-state: paused; }
 @keyframes orbit-progress { to { transform: rotate(360deg); } }

@@ -1186,7 +1186,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       updateWorkEta();
       if (rounds > 0) await showDesktopStatus('Waiting for '+turnModel+' to review the last step', generation);
       if (generation !== conversationGeneration) return;
-      for (const q of queuedMessages.splice(0)) { if (q.gen === generation) messages.push({ role: "user", content: "The user sent this while you were working. Finish the current task first, then answer this too: " + q.text }); } const roundCap = needsWebLookup ? 12 : 40; const atLimit = roundsWithoutProgress >= 3 || rounds >= roundCap;
+      for (const q of queuedMessages.splice(0)) { if (q.gen === generation) { messages.push({ role: "user", content: midTurnPrefix + q.text }); turnToolGroup = null; } } const roundCap = needsWebLookup ? 12 : 40; const atLimit = roundsWithoutProgress >= 3 || rounds >= roundCap;
       const checkpoint = atLimit
         ? 'The tool budget is exhausted. Reply without tool calls. State what the observed results confirmed, the specific failure, and what remains. Do not assume completion.'
         : rounds >= 32 ? 'The tool budget is nearly exhausted. Use the next tool call for the remaining action or final verification. Reuse evidence already collected.'
@@ -1739,7 +1739,7 @@ function addMsg(role, text) {
   else bubble.textContent = text;
   scheduleWorkspaceBottomScroll(true); return wrapper;
 }
-let nextSendShown = false; const queuedMessages = []; function queueMessage() { const input = $("prompt"); const text = input.value.trim(); if (!text) return; queuedMessages.push({ text, gen: conversationGeneration }); addMsg("user", text); if (activeAssistantPlaceholder) $("messages").append(activeAssistantPlaceholder); input.value = ""; input.style.height = "auto"; } async function sendMessage() {
+const midTurnPrefix = "The user sent this while you were working. Finish the current task first, then answer this too: "; let nextSendShown = false; const queuedMessages = []; function queueMessage() { const input = $("prompt"); const text = input.value.trim(); if (!text) return; queuedMessages.push({ text, gen: conversationGeneration }); addMsg("user", text); if (activeAssistantPlaceholder) $("messages").append(activeAssistantPlaceholder); input.value = ""; input.style.height = "auto"; } async function sendMessage() {
   const input = $('prompt'); const content = input.value.trim(); if (!content || busy) return;
   const literalCommand = /^\/run\s+([\s\S]+)$/i.exec(content)?.[1];
   const directWeather = !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
@@ -1833,7 +1833,7 @@ function openChat(id) {
   cancelConversationWork(); releasePendingApproval();
   currentChatId = chat.id; messages = JSON.parse(JSON.stringify(chat.messages));
   $('messages').replaceChildren();
-  for (const item of messages) if ((item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content) addMsg(item.role, item.content);
+  for (const item of messages) if ((item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content) addMsg(item.role, item.content.replace(midTurnPrefix, ''));
   navigate('chat'); renderHistory(); scheduleWorkspaceBottomScroll(true);
 }
 function deleteChat(id) {
