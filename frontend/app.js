@@ -1096,6 +1096,8 @@ function canonicalPublicLink(value) {
   } catch { return null; }
 }
 async function runAgent(placeholder, generation, previousRequest = '') {
+  const modelEndpoint = endpoint;
+  const turnModel = selectedModel;
   const currentRequest = messages.at(-1).content;
   const publicLinks = new Set();
   for (const match of currentRequest.matchAll(/https:\/\/[^\s<>"`]+/gi)) {
@@ -1138,7 +1140,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     'For consequential numbers, prioritize the original dataset, study, or methodology. Cite the source that actually supports the figure. If a snippet lacks the information needed to interpret a number reliably, say so before drawing a conclusion.',
     'Look for original records, data, or direct statements first, then independent specialists who show their evidence. Prefer those over mainstream coverage when they establish the same facts. Judge each source by its evidence, dates, and independence. A source being mainstream or alternative is not evidence for or against its claims.',
     'Check both the publication date and when the reported event took place. Prefer the newest relevant evidence that supports the claim. Label the date or period your answer covers, and say when recency cannot be verified. For material disputed claims, look for independent corroboration rather than multiple sites repeating one source. Notice repeated wording, shared citations, and clusters of outlets citing the same original source. Count shared reporting as one line of evidence. Describe observable patterns without inferring coordination or intent from repetition alone. Explain meaningful disagreements and distinguish established facts, source claims, and your own inference or recommendation.',
-    'Give a brief answer with direct links to results that support the findings. Search snippets are limited evidence. Never claim to have read the full pages or cite a link you did not receive from search. For dated rankings or records, confirm the source covers the requested period. Do not substitute older figures. If results do not establish a claim, say what remains uncertain.'
+    'Give a brief answer with direct links to results that support the findings. Search snippets and truncated page excerpts are limited evidence. Do not treat the newest item you happened to read as the latest if the search results suggest a newer one. Never claim to have read the full pages or cite a link you did not receive from search. For dated rankings or records, confirm the source covers the requested period. Do not substitute older figures. If results do not establish a claim, say what remains uncertain.'
   );
   if (isMusicRequest) rules.push('For music, use only the service the user names. Use open_youtube only when they ask to play or watch on YouTube, and open_spotify only when they ask for Spotify. Follow the tool result exactly; never claim playback unless confirmed. Do not inspect or click Spotify after open_spotify.');
   if (!excludedTools.includes('run_terminal')) rules.push("For any question about this computer (installed software, driver or app versions, hardware, files, processes), never tell the user to run a command. Call run_terminal yourself and answer from its output. The shell is Windows PowerShell 5.1.");
@@ -1165,7 +1167,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   const failedCalls = new Set();
   const lastObservations = new Map();
   const failedShellCommands = new Set();
-  const screenModel = JSON.stringify([endpoint, selectedModel]);
+  const screenModel = JSON.stringify([modelEndpoint, turnModel]);
   const textOnlyScreenRule = 'The current endpoint rejected desktop images. Use inspect_desktop and screenshot OCR to read visible text. Click from OCR only if it clearly identifies the intended control. If neither can expose the target, explain what is blocked.';
   if (textOnlyScreenModels.has(screenModel)) messages[0].content += '\n\n' + textOnlyScreenRule;
   let turnToolGroup = null;
@@ -1174,9 +1176,9 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   while (generation === conversationGeneration) {
     let response;
     try {
-      workEtaActivity = 'Waiting for '+selectedModel;
+      workEtaActivity = 'Waiting for '+turnModel;
       updateWorkEta();
-      if (rounds > 0) await showDesktopStatus('Waiting for '+selectedModel+' to review the last step', generation);
+      if (rounds > 0) await showDesktopStatus('Waiting for '+turnModel+' to review the last step', generation);
       if (generation !== conversationGeneration) return;
       const atLimit = roundsWithoutProgress >= 3 || rounds >= 40;
       const checkpoint = atLimit
@@ -1187,7 +1189,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         const tool_calls = [{ id: createId(), type: 'function', function: { name: 'get_weather', arguments: JSON.stringify({ place: directWeatherPlace }) } }];
         response = { content: '', tool_calls, message: { role: 'assistant', content: '', tool_calls } };
       } else {
-        response = await invoke('agent_chat', { endpoint, model: selectedModel, messages: recentAgentContext(turnStart, [retryMessage, checkpoint].filter(Boolean).join('\n\n')), generation: currentGenerationPayload(), turnId: generation, excludedTools, requireTool });
+        response = await invoke('agent_chat', { endpoint: modelEndpoint, model: turnModel, messages: recentAgentContext(turnStart, [retryMessage, checkpoint].filter(Boolean).join('\n\n')), generation: currentGenerationPayload(), turnId: generation, excludedTools, requireTool });
       }
       retryMessage = '';
       requireTool = false;
@@ -1543,21 +1545,34 @@ function applyBackground() {
     $('workspace').style.backgroundImage = '';
   }
 }
+let providerConnectAttempt = 0;
 async function connectProvider() {
   if (!invoke) { setStatus('Open the Orbit desktop app to connect'); toast('The browser preview cannot connect to local services'); return false; }
-  endpoint = ($('endpoint').value || '').trim().replace(/\/$/, '');
-  if (!isLocalEndpoint(endpoint)) { setStatus('Use an HTTP endpoint on this computer'); toast('For safety, connect to localhost or 127.x.x.x'); return false; }
+  const attempt = ++providerConnectAttempt;
+  const candidate = ($('endpoint').value || '').trim().replace(/\/$/, '');
+  if (!isLocalEndpoint(candidate)) {
+    if (selectedModel) setStatus('Connected to previous endpoint', true);
+    else setStatus('Use an HTTP endpoint on this computer');
+    toast('For safety, connect to localhost or 127.x.x.x');
+    return false;
+  }
   setStatus('Checking local endpoint…');
   try {
-    const models = await invoke('list_models', { endpoint });
+    const models = await invoke('list_models', { endpoint: candidate });
+    if (attempt !== providerConnectAttempt) return false;
     if (!models.length) throw new Error('No models were returned by the local service.');
+    endpoint = candidate;
     selectedModel = [preferredModel, selectedModel, ...models].find((model) => models.includes(model));
     preferredModel = selectedModel;
     [$('model'), $('modelPicker')].forEach((select) => { select.replaceChildren(...models.map((name) => new Option(name, name))); select.value = selectedModel; });
     setStatus('Connected', true); persistAppSettings(); closeSettings(); toast('Connected to local AI service'); return true;
   } catch (error) {
-    selectedModel = ''; setStatus('Not connected · ' + String(error));
-    [$('model'), $('modelPicker')].forEach((select) => select.replaceChildren(new Option('Not connected', '')));
+    if (attempt !== providerConnectAttempt) return false;
+    if (selectedModel) setStatus('Connected to previous endpoint', true);
+    else {
+      setStatus('Not connected · ' + String(error));
+      [$('model'), $('modelPicker')].forEach((select) => select.replaceChildren(new Option('Not connected', '')));
+    }
     addActivity('Connection failed: ' + String(error)); toast('Could not connect to the model service'); return false;
   }
 }
@@ -1688,7 +1703,7 @@ async function sendMessage() {
   const input = $('prompt'); const content = input.value.trim(); if (!content || busy) return;
   const literalCommand = /^\/run\s+([\s\S]+)$/i.exec(content)?.[1];
   const directWeather = !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
-  if ((!selectedModel && !literalCommand && !directWeather) || !invoke) { openSettings('providers'); toast('Connect a model first'); return; }
+  if (((!selectedModel || !isLocalEndpoint(endpoint)) && !literalCommand && !directWeather) || !invoke) { openSettings('providers'); toast('Connect a model first'); return; }
   compactPriorAgentTrace();
   const previousRequest = messages.findLast((item) => item.role === 'user')?.content || '';
   const useAgentTools = shouldUseAgentTools(content, previousRequest);
@@ -1922,11 +1937,6 @@ document.addEventListener('change', (event) => {
   if (optionalSampling.includes(el.id)) {
     if (el.validity.valid) setGenerationValue(el.id, el.value);
     else { el.reportValidity(); syncGenerationControls(); }
-  }
-  if (el.id === 'endpoint') {
-    const value = el.value.trim().replace(/\/$/, '');
-    if (isLocalEndpoint(value)) { endpoint = value; persistAppSettings(); }
-    else toast('For safety, use an HTTP endpoint on this computer');
   }
 });
 document.addEventListener('click', (event) => {
