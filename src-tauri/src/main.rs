@@ -357,6 +357,10 @@ struct GenerationSettings {
     presence_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
     thinking: Option<String>,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
+    repeat_penalty: Option<f32>,
+    seed: Option<u32>,
 }
 
 impl GenerationSettings {
@@ -393,17 +397,40 @@ impl GenerationSettings {
                 object.insert(key.into(), json!(value));
             }
         }
-        if let Some(mode) = self.thinking.as_deref() {
-            match mode {
-                "on" | "off" => {
-                    object.insert(
-                        "chat_template_kwargs".into(),
-                        json!({ "enable_thinking": mode == "on" }),
-                    );
-                }
-                "default" => {}
-                _ => return Err("Choose model default, thinking on, or thinking off.".into()),
+        if let Some(value) = self.top_k {
+            if value > 10_000 {
+                return Err("Top K must be between 0 and 10,000.".into());
             }
+            object.insert("top_k".into(), json!(value));
+        }
+        if let Some(value) = self.seed {
+            if value == u32::MAX {
+                return Err("Use a seed from 0 through 4,294,967,294.".into());
+            }
+            object.insert("seed".into(), json!(value));
+        }
+        for (key, value, range) in [
+            ("min_p", self.min_p, 0.0..=1.0),
+            ("repeat_penalty", self.repeat_penalty, 0.01..=4.0),
+        ] {
+            if let Some(value) = value {
+                if !range.contains(&value) {
+                    return Err(format!("{key} must be between {} and {}.", range.start(), range.end()));
+                }
+                object.insert(key.into(), json!(value));
+            }
+        }
+        let thinking = match self.thinking.as_deref() {
+            None | Some("default") => None,
+            Some("on") => Some(json!({ "enable_thinking": true })),
+            Some("off") => Some(json!({ "enable_thinking": false })),
+            Some(level @ ("low" | "high" | "xhigh")) => Some(json!({
+                "enable_thinking": true, "reasoning_effort": level
+            })),
+            _ => return Err("Choose a supported reasoning effort.".into()),
+        };
+        if let Some(thinking) = thinking {
+            object.insert("chat_template_kwargs".into(), thinking);
         }
         Ok(())
     }
@@ -2556,6 +2583,40 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::build_youtube_search_url;
+
+    #[test]
+    fn generation_settings_send_qwen_effort_and_optional_sampling() {
+        let settings: super::GenerationSettings = serde_json::from_value(serde_json::json!({
+            "thinking": "xhigh", "topK": 20, "minP": 0.05, "repeatPenalty": 1.1, "seed": 0
+        })).unwrap();
+        let mut payload = serde_json::json!({"model": "qwen4"});
+        settings.apply_to(&mut payload).unwrap();
+        assert_eq!(payload["chat_template_kwargs"], serde_json::json!({
+            "enable_thinking": true, "reasoning_effort": "xhigh"
+        }));
+        assert_eq!(payload["top_k"], 20);
+        assert_eq!(payload["seed"], 0);
+        assert!((payload["min_p"].as_f64().unwrap() - 0.05).abs() < 0.000_001);
+        assert!((payload["repeat_penalty"].as_f64().unwrap() - 1.1).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn generation_settings_preserve_default_and_legacy_modes() {
+        for (mode, expected) in [
+            ("default", serde_json::Value::Null),
+            ("on", serde_json::json!({"enable_thinking": true})),
+            ("off", serde_json::json!({"enable_thinking": false})),
+        ] {
+            let settings = super::GenerationSettings {
+                thinking: Some(mode.into()),
+                ..Default::default()
+            };
+            let mut payload = serde_json::json!({"model": "qwen4"});
+            settings.apply_to(&mut payload).unwrap();
+            assert_eq!(payload["chat_template_kwargs"], expected);
+            assert!(payload.get("top_k").is_none());
+        }
+    }
 
     #[test]
     fn youtube_search_uses_encoded_title_on_expected_domain() {

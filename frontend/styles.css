@@ -571,3 +571,6 @@ body[data-theme="paper"][data-color-scheme="light"] {
   background: var(--panel2);
   overflow-wrap: anywhere;
 }
+
+.composer .effort-picker{min-width:0;max-width:132px;text-overflow:ellipsis}
+@media(max-width:640px){.composer .effort-picker{max-width:88px}.composer .tools{display:flex;flex-wrap:wrap;justify-content:flex-end}.composer .mode{display:none}.composer .access-control{margin-right:auto}}

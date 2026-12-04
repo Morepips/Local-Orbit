@@ -39,7 +39,9 @@ let endpoint = '';
 let selectedModel = '';
 let preferredModel = '';
 let modelPreferenceExplicit = false;
-const generationDefaults = { temperature: null, topP: null, maxTokens: null, presencePenalty: null, frequencyPenalty: null, thinking: 'default' };
+const generationDefaults = { temperature: null, topP: null, maxTokens: null, presencePenalty: null, frequencyPenalty: null, topK: null, minP: null, repeatPenalty: null, seed: null, thinking: 'default' };
+const thinkingModes = ['default', 'on', 'off', 'low', 'high', 'xhigh'];
+const optionalSampling = ['topK', 'minP', 'repeatPenalty', 'seed'];
 let generationSettings = { ...generationDefaults };
 let messages = [];
 let busy = false;
@@ -388,13 +390,13 @@ function loadAppSettings() {
     if (typeof saved.automaticUpdateChecks === 'boolean') automaticUpdateChecks = saved.automaticUpdateChecks;
     if (saved.generation && typeof saved.generation === 'object') {
       generationSettings = { ...generationDefaults, ...saved.generation };
-      for (const key of ['temperature', 'topP', 'presencePenalty', 'frequencyPenalty']) {
+      for (const key of ['temperature', 'topP', 'presencePenalty', 'frequencyPenalty', ...optionalSampling]) {
         if (generationSettings[key] === null || generationSettings[key] === undefined || generationSettings[key] === '') generationSettings[key] = null;
         else if (!Number.isFinite(Number(generationSettings[key]))) generationSettings[key] = generationDefaults[key];
         else generationSettings[key] = Number(generationSettings[key]);
       }
       generationSettings.maxTokens = generationSettings.maxTokens === null || generationSettings.maxTokens === undefined || generationSettings.maxTokens === '' ? null : Math.max(1, Math.min(8192, Number(generationSettings.maxTokens) || 1));
-      if (!['default', 'on', 'off'].includes(generationSettings.thinking)) generationSettings.thinking = 'default';
+      if (!thinkingModes.includes(generationSettings.thinking)) generationSettings.thinking = 'default';
     }
   } catch { /* Use safe defaults if stored settings are invalid. */ }
 }
@@ -403,7 +405,7 @@ function persistAppSettings() {
   catch { toast('Could not save settings on this device'); }
 }
 function syncGenerationControls() {
-  for (const [id, key] of [['temperature', 'temperature'], ['topP', 'topP'], ['maxTokens', 'maxTokens'], ['presencePenalty', 'presencePenalty'], ['frequencyPenalty', 'frequencyPenalty'], ['thinkingMode', 'thinking']]) {
+  for (const [id, key] of [['temperature', 'temperature'], ['topP', 'topP'], ['maxTokens', 'maxTokens'], ['presencePenalty', 'presencePenalty'], ['frequencyPenalty', 'frequencyPenalty'], ['thinkingMode', 'thinking'], ['effortPicker', 'thinking'], ...optionalSampling.map((key) => [key, key])]) {
     const control = $(id); if (control) control.value = generationSettings[key] ?? control.dataset.modelDefault ?? '';
   }
   for (const [id, key, suffix] of [['temperatureValue', 'temperature', ''], ['topPValue', 'topP', ''], ['maxTokensValue', 'maxTokens', ' tokens'], ['presencePenaltyValue', 'presencePenalty', ''], ['frequencyPenaltyValue', 'frequencyPenalty', '']]) {
@@ -1647,7 +1649,11 @@ document.addEventListener('change', (event) => {
   if (el.id === 'maxTokens') setGenerationValue('maxTokens', el.value);
   if (el.id === 'presencePenalty') setGenerationValue('presencePenalty', el.value);
   if (el.id === 'frequencyPenalty') setGenerationValue('frequencyPenalty', el.value);
-  if (el.id === 'thinkingMode') setGenerationValue('thinking', el.value);
+  if (el.id === 'thinkingMode' || el.id === 'effortPicker') setGenerationValue('thinking', el.value);
+  if (optionalSampling.includes(el.id)) {
+    if (el.validity.valid) setGenerationValue(el.id, el.value);
+    else { el.reportValidity(); syncGenerationControls(); }
+  }
   if (el.id === 'endpoint') {
     const value = el.value.trim().replace(/\/$/, '');
     if (isLocalEndpoint(value)) { endpoint = value; persistAppSettings(); }

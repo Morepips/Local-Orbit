@@ -32,6 +32,8 @@ Download the latest installer from [Releases](https://github.com/Morepips/Local-
 
 You also need a local model server that exposes an OpenAI-compatible `/v1` endpoint. In **Settings → Local AI**, choose an Ollama, LM Studio, or llama.cpp preset, or enter a custom local endpoint, then connect.
 
+Orbit starts with the server's defaults. Use the reasoning menu next to the model picker for **Fast** replies or **Deep** effort on more involved tasks. **Settings → Local AI** has reply length and creativity controls, plus advanced sampling options for compatible servers. Reasoning effort also applies when the agent calls a model between tool steps. GPU placement and speculative decoding are configured on the model server.
+
 Windows may list an older Local Orbit installation separately from Orbit. Keep app data if you uninstall the older entry so Orbit retains your chats and settings.
 
 ## Build from source
