@@ -309,6 +309,7 @@ function shouldUseAgentTools(requestText, previousRequest = '') {
   if (isGeneralFantasyRanking(text)) return false;
   if (!text) return false;
   if (/^(?:(?:hey|hi|hello|yo|thanks|thank you|good morning|good evening|what's up|how are you)(?:[,!. ]+(?:orbit|there|again))?)[!?.\s]*$/i.test(text)) return false;
+  return true; // Orbit: always offer tools
   const conversationalLead = /^(?:what|why|when|where|who|which|how|is|are|am|do|does|did|can|could|would|should|tell me|explain|describe|compare|recommend|help me understand)\b/i.test(text);
   const asksForAction = /^(?:please\s+)?(?:do|make|create|edit|write|save|delete|remove|open|launch|start|stop|click|type|press|scroll|run|execute|build|compile|install|download|move|copy|rename|organize|inspect|search|find|read|list|schedule|send|play|watch|capture|switch|connect|check|verify|configure|set up|fix|update|change|set)\b|^(?:can|could|would|will)\s+(?:you|we)\s+(?:please\s+)?(?:do|make|create|edit|write|save|delete|remove|open|launch|start|stop|click|type|press|scroll|run|execute|build|install|download|move|copy|rename|organize|inspect|search|find|read|list|schedule|send|play|watch|capture|switch|connect|check|verify|configure|fix|update|change|set)\b|^(?:i want you to|i need you to|help me (?:to |with |fix|make|build|set up|install|configure))\b/i.test(text);
   if (asksForAction) return true;
@@ -337,10 +338,10 @@ function excludedTaskTools(requestText) {
 
   // Check the mixed scope first so mentioning the GUI after file tools does
   // not disable file access that the user explicitly allowed.
-  if (fileAndDesktopOnly) return ['run_terminal', 'search_web', 'open_youtube', 'open_spotify'];
-  if (desktopOnly) return ['run_terminal', 'list_files', 'find_files', 'read_file', 'write_file', 'edit_file', 'search_web', 'open_youtube', 'open_spotify'];
+  if (fileAndDesktopOnly) return ['run_shell', 'run_terminal', 'search_web', 'open_youtube', 'open_spotify'];
+  if (desktopOnly) return ['run_shell', 'run_terminal', 'list_files', 'find_files', 'read_file', 'write_file', 'edit_file', 'search_web', 'open_youtube', 'open_spotify'];
   if (noShell) {
-    return ['run_terminal'];
+    return ['run_shell', 'run_terminal'];
   }
   return [];
 }
@@ -756,10 +757,11 @@ function renderActivity() {
     row.append(time, label); return row;
   }));
 }
+function isShellTool(name) { return name === 'run_terminal' || name === 'run_shell'; }
 function toolTitle(call) {
   const args = JSON.parse(call.function.arguments || '{}');
   const name = call.function.name;
-  const title = ({ search_web: 'Search the web', read_public_page: 'Read public page', wait_for_window: 'Wait for window', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
+  const title = ({ search_web: 'Search the web', read_public_page: 'Read public page', wait_for_window: 'Wait for window', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', run_shell: 'Run PowerShell command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
   let detail = '';
   if (name === 'run_terminal') detail = `Working directory: ${args.working_directory || homeDirectory}\n\n${args.command || ''}`;
   else if (name === 'write_file') detail = `${args.path || ''}\n\n${args.content || ''}`;
@@ -777,7 +779,7 @@ function toolTitle(call) {
   else if (name === 'hotkey') detail = Array.isArray(args.keys) ? args.keys.join(' + ') : '';
   else if (name === 'click_ui_element') detail = `Control: ${args.name || ''}${args.control_type ? `\nType: ${args.control_type}` : ''}${args.match_index !== undefined ? `\nMatch: ${args.match_index}` : ''}${args.window_title ? `\nWindow: ${args.window_title}` : ''}`;
   else detail = args.path || '.';
-  const warning = name === 'run_terminal'
+  const warning = isShellTool(name)
     ? 'Runs as your Windows account. The command can access other files and the network. Inspect the exact command.'
     : name === 'edit_file' ? 'This changes the file shown above. Review both pieces of text before allowing.'
     : name === 'write_file'
@@ -797,7 +799,7 @@ function toolTitle(call) {
 function createToolGroup(calls) {
   const group = document.createElement('details'); group.className = 'tool-group';
   const summary = document.createElement('summary'); summary.className = 'tool-group-summary';
-  const commandsOnly = calls.every((call) => call.function.name === 'run_terminal');
+  const commandsOnly = calls.every((call) => isShellTool(call.function.name));
   summary.textContent = commandsOnly ? 'Running commands…' : 'Using tools…';
   const items = document.createElement('div'); items.className = 'tool-group-items';
   group.append(summary, items); $('messages').append(group); scheduleWorkspaceBottomScroll(true);
@@ -805,7 +807,7 @@ function createToolGroup(calls) {
 }
 function appendToolGroupCalls(toolGroup, calls) {
   toolGroup.calls.push(...calls);
-  toolGroup.commandsOnly = toolGroup.calls.every((call) => call.function.name === 'run_terminal');
+  toolGroup.commandsOnly = toolGroup.calls.every((call) => isShellTool(call.function.name));
   toolGroup.summary.textContent = toolGroup.commandsOnly ? 'Running commands…' : 'Using tools…';
 }
 function createToolCard(call, needsApproval, container = null) {
@@ -819,12 +821,12 @@ function createToolCard(call, needsApproval, container = null) {
   const state = document.createElement('span'); state.className = 'tool-activity-status'; state.textContent = needsApproval ? 'Approval needed' : 'Running…';
   title.append(label, state);
   const detail = document.createElement('pre'); detail.textContent = display.detail;
-  if (call.function.name === 'run_terminal') {
-    const shell = document.createElement('div'); shell.className = 'tool-activity-shell'; shell.textContent = 'Shell';
+  if (isShellTool(call.function.name)) {
+    const shell = document.createElement('div'); shell.className = 'tool-activity-shell'; shell.textContent = call.function.name === 'run_shell' ? 'Persistent PowerShell' : 'Shell';
     const args = JSON.parse(call.function.arguments || '{}');
     const command = document.createElement('pre'); command.className = 'tool-command'; command.textContent = args.command || '';
     addCopyButton(command, args.command || '', 'Copy terminal command');
-    const directory = document.createElement('div'); directory.className = 'tool-activity-directory'; directory.textContent = `Working directory: ${args.working_directory || homeDirectory}`;
+    const directory = document.createElement('div'); directory.className = 'tool-activity-directory'; directory.textContent = call.function.name === 'run_shell' ? `Timeout: ${args.timeout_secs ?? 30}s${args.reset ? ' · Reset session before running' : ''}` : `Working directory: ${args.working_directory || homeDirectory}`;
     const body = document.createElement('div'); body.className = 'tool-activity-body'; body.append(shell, command, directory);
     const warning = document.createElement('p'); warning.textContent = needsApproval ? display.warning : ''; if (!needsApproval) warning.style.display = 'none'; body.append(warning);
     if (needsApproval) {
@@ -841,7 +843,7 @@ function createToolCard(call, needsApproval, container = null) {
   if (needsApproval) {
     const actions = document.createElement('div'); actions.className = 'approval-actions';
     const deny = document.createElement('button'); deny.className = 'subtle'; deny.textContent = 'Deny'; deny.dataset.action = 'deny-tool';
-    const allow = document.createElement('button'); allow.className = 'actionbtn compact'; allow.textContent = call.function.name === 'run_terminal' ? 'Run once' : call.function.name === 'write_file' ? 'Write once' : call.function.name === 'edit_file' ? 'Edit once' : 'Allow once'; allow.dataset.action = 'approve-tool';
+    const allow = document.createElement('button'); allow.className = 'actionbtn compact'; allow.textContent = call.function.name === 'write_file' ? 'Write once' : call.function.name === 'edit_file' ? 'Edit once' : 'Allow once'; allow.dataset.action = 'approve-tool';
     actions.append(deny, allow); body.append(actions);
   }
   card.append(title, body);
@@ -1151,10 +1153,10 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       updateWorkEta();
       if (rounds > 0) await showDesktopStatus('Waiting for '+selectedModel+' to review the last step', generation);
       if (generation !== conversationGeneration) return;
-      const atLimit = roundsWithoutProgress >= 3 || rounds >= 18;
+      const atLimit = roundsWithoutProgress >= 3 || rounds >= 40;
       const checkpoint = atLimit
         ? 'The tool budget is exhausted. Reply without tool calls. State what the observed results confirmed, the specific failure, and what remains. Do not assume completion.'
-        : rounds >= 12 ? 'The tool budget is nearly exhausted. Use the next tool call for the remaining action or final verification. Reuse evidence already collected.'
+        : rounds >= 32 ? 'The tool budget is nearly exhausted. Use the next tool call for the remaining action or final verification. Reuse evidence already collected.'
           : '';
       response = await invoke('agent_chat', { endpoint, model: selectedModel, messages: recentAgentContext(turnStart, [retryMessage, checkpoint].filter(Boolean).join('\n\n')), generation: currentGenerationPayload(), turnId: generation, excludedTools, requireTool });
       retryMessage = '';
@@ -1186,7 +1188,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     }
     if (generation !== conversationGeneration) return;
     recordTurnStats(response.stats, response.content);
-    const noProgress = (roundsWithoutProgress >= 3 || rounds >= 18) && response.tool_calls?.length;
+    const noProgress = (roundsWithoutProgress >= 3 || rounds >= 40) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
       if (needsWebLookup && !hasSearchResults) return showLookupUnavailable(placeholder);
       const protocolOnly = !response.content?.trim() || /^(?:\s*<\|[a-z_]+\|?>\s*)+$/i.test(response.content || '');
@@ -1272,7 +1274,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         continue;
       }
       const fingerprint = call.function.name + JSON.stringify(Object.entries(args).sort(([a], [b]) => a.localeCompare(b)));
-      if (failedCalls.has(fingerprint) || (terminalFailed && call.function.name === 'run_terminal')) {
+      if (failedCalls.has(fingerprint) || (terminalFailed && isShellTool(call.function.name))) {
         const reason = failedCalls.has(fingerprint)
           ? 'This same action already failed. Use its error to choose a different approach.'
           : 'A command in this batch failed. Inspect its result before running another command.';
@@ -1281,7 +1283,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         previousToolSucceeded = false;
         continue;
       }
-      const activityLabel = ({ search_web: 'Searching the web', read_public_page: 'Reading a public page', wait_for_window: 'Waiting for window', open_youtube: 'Opening YouTube', run_terminal: 'Running terminal', inspect_desktop: 'Checking desktop', click_ui_element: 'Using desktop control', capture_screen: 'Capturing screen', move_mouse: 'Moving mouse', click_mouse: 'Clicking', scroll_mouse: 'Scrolling', type_text: 'Typing', press_key: 'Pressing a key', hotkey: 'Using keyboard shortcut', read_file: 'Reading file', write_file: 'Writing file', edit_file: 'Editing file', find_files: 'Finding files', list_files: 'Checking files' })[call.function.name] || 'Working on task';
+      const activityLabel = ({ search_web: 'Searching the web', read_public_page: 'Reading a public page', wait_for_window: 'Waiting for window', open_youtube: 'Opening YouTube', run_terminal: 'Running terminal', run_shell: 'Running PowerShell', inspect_desktop: 'Checking desktop', click_ui_element: 'Using desktop control', capture_screen: 'Capturing screen', move_mouse: 'Moving mouse', click_mouse: 'Clicking', scroll_mouse: 'Scrolling', type_text: 'Typing', press_key: 'Pressing a key', hotkey: 'Using keyboard shortcut', read_file: 'Reading file', write_file: 'Writing file', edit_file: 'Editing file', find_files: 'Finding files', list_files: 'Checking files' })[call.function.name] || 'Working on task';
       workEtaActivity = activityLabel;
       updateWorkEta();
       const decision = accessMode === 'full'
@@ -1310,7 +1312,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       }
       if (!previousToolSucceeded) {
         failedCalls.add(fingerprint);
-        if (call.function.name === 'run_terminal') terminalFailed = true;
+        if (isShellTool(call.function.name)) terminalFailed = true;
       }
       if (String(decision.result).startsWith('__LOCAL_ORBIT_VERIFY__')) {
         const verified = JSON.parse(String(decision.result).slice('__LOCAL_ORBIT_VERIFY__'.length));
@@ -1327,7 +1329,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     const allCompleted = toolStates.length === toolGroup.calls.length && toolStates.every((state) => state === 'Completed');
     const needsAttention = toolStates.length !== toolGroup.calls.length || toolStates.some((state) => state === 'Failed' || state === 'Denied');
     const actionCount = toolGroup.calls.length;
-    const commandCount = toolGroup.calls.filter((call) => call.function.name === 'run_terminal').length;
+    const commandCount = toolGroup.calls.filter((call) => isShellTool(call.function.name)).length;
     const usedBrowser = toolGroup.calls.some((call) => ['open_spotify', 'open_youtube'].includes(call.function.name));
     const failedCard = toolGroup.items.querySelector('.tool-activity.failed');
     const denied = toolStates.includes('Denied');
@@ -1337,11 +1339,11 @@ async function runAgent(placeholder, generation, previousRequest = '') {
           : toolGroup.commandsOnly ? `Ran ${actionCount === 1 ? 'a command' : 'commands'}`
             : actionCount === 1 ? 'Used a tool' : `Used ${actionCount} tools`
       : failedCard?.querySelector('.tool-activity-status')?.textContent === 'Failed'
-        ? failedCard.querySelector('.tool-activity-summary span')?.textContent === 'Run terminal command' ? 'Command failed' : 'Tool failed'
+        ? ['Run terminal command', 'Run PowerShell command'].includes(failedCard.querySelector('.tool-activity-summary span')?.textContent) ? 'Command failed' : 'Tool failed'
         : denied ? 'Action denied' : needsAttention ? 'Needs attention'
           : toolGroup.commandsOnly ? 'Running commands…' : 'Using tools…';
     toolGroup.summary.title = toolGroup.calls.map((call) => {
-      if (call.function.name === 'run_terminal') {
+      if (isShellTool(call.function.name)) {
         try { return `Shell: ${JSON.parse(call.function.arguments || '{}').command || ''}`; } catch { return 'Shell command'; }
       }
       return toolTitle(call).title;
