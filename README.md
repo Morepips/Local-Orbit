@@ -32,6 +32,8 @@ Download the latest installer from [Releases](https://github.com/Morepips/Local-
 
 You also need a local model server that exposes an OpenAI-compatible `/v1` endpoint. In **Settings → Local AI**, choose an Ollama, LM Studio, or llama.cpp preset, or enter a custom local endpoint, then connect.
 
+Orbit starts with the server's defaults. Use the reasoning menu next to the model picker for **Fast** replies or **Deep** effort on more involved tasks. **Settings → Local AI** has reply length and creativity controls, plus advanced sampling options for compatible servers. Reasoning effort also applies when the agent calls a model between tool steps. GPU placement and speculative decoding are configured on the model server.
+
 Windows may list an older Local Orbit installation separately from Orbit. Keep app data if you uninstall the older entry so Orbit retains your chats and settings.
 
 ## Build from source
@@ -48,7 +50,9 @@ To build an installer, run `cargo tauri build`. The `run-local-orbit.cmd` script
 
 ## Privacy and security
 
+- For reading public HTTPS pages, Orbit can extract page text and link labels in a separate HTTP client. It uses an exact link supplied in the request or returned by public search, checks and pins the public address, and fetches only HTML. The reader does not send your browser cookies, execute page scripts, follow redirects, or use your signed-in tabs. Interactive browsing still uses the desktop tools and your selected access mode.
 - Orbit sends model requests to the configured loopback endpoint. Background web research uses DuckDuckGo or a user-configured local SearXNG service without opening a browser. Orbit omits raw search tool queries and results from saved history. User messages and final answers follow the chat history setting.
+- Full access runs tools without approval prompts. The agent is told to ask before deleting, sending, buying, or installing, but a model can ignore that instruction. Use Ask mode when it matters.
 - Raw screen captures and screenshot OCR go only to your local endpoint, stay in memory, and are stripped from saved history. Assistant replies may include text read from the screen.
 - Chat history stays on your device and can be deleted per chat or wiped in settings.
 - The frontend has no direct filesystem, shell, or mouse access. It goes through a small set of Rust commands.
