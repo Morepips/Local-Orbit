@@ -341,7 +341,7 @@ function isProcessListRequest(requestText) {
   return /\b(?:what\s+(?:process(?:es)?|programs?|apps?)\b.{0,50}\b(?:running|open|active)|what\s+am\s+i\s+running\b|what(?:'s|\s+is)\s+running\b.{0,40}\b(?:pc|computer|system)|(?:list|show|check|see|inspect)\b.{0,40}\b(?:running\s+)?(?:processes|programs|apps)|task\s+manager)\b/i.test(String(requestText || ''));
 }
 function requestNeedsDesktopTools(requestText) {
-  return /\b(?:gui|desktop|screen|screenshot|window|mouse|click|keyboard|browser|website|youtube|spotify|calendar|button|tab|music|song|play|watch|launch app|open app|open|launch|start|focus|press key|type into|turn .{0,40}\b(?:on|off)|toggle|settings?|theme|appearance|dark mode|light mode|color scheme)\b/i.test(String(requestText || ''));
+  return /\b(?:gui|desktop|screen|screenshot|window|mouse|click|keyboard|browser|website|youtube|spotify|calendar|button|tab|music|song|play|watch|launch app|open app|open|launch|start (?:up |the |my )?(?:app|application|program)|focus|press key|type into|turn .{0,40}\b(?:on|off)|toggle|settings?|theme|appearance|dark mode|light mode|color scheme)\b/i.test(String(requestText || ''));
 }
 function excludedTaskTools(requestText) {
   const request = requestText.replace(/[-\u2010-\u2015]/g, ' ').replace(/\s+/g, ' ');
@@ -1171,7 +1171,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   let roundsWithoutProgress = 0;
   let rounds = 0;
   const failedCalls = new Set();
-  const lastObservations = new Map();
+  const lastObservations = new Map(); const seenObservations = new Set();
   const failedShellCommands = new Set();
   const screenModel = JSON.stringify([modelEndpoint, turnModel]);
   const textOnlyScreenRule = 'The current endpoint rejected desktop images. Use inspect_desktop and screenshot OCR to read visible text. Click from OCR only if it clearly identifies the intended control. If neither can expose the target, explain what is blocked.';
@@ -1361,7 +1361,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       if (previousToolSucceeded) {
         const observation = String(decision.result);
         const readOnly = ['read_file', 'list_files', 'find_files', 'search_web', 'read_public_page', 'get_weather', 'inspect_desktop', 'list_elements', 'wait_for_window'].includes(call.function.name);
-        madeProgress ||= !readOnly || lastObservations.get(fingerprint) !== observation;
+        madeProgress ||= !readOnly || (lastObservations.get(fingerprint) !== observation && !seenObservations.has(observation)); if (readOnly) seenObservations.add(observation);
         if (readOnly) lastObservations.set(fingerprint, observation);
       }
       if (call.function.name === 'search_web' && previousToolSucceeded) {
@@ -1629,9 +1629,9 @@ function appendInlineMarkdown(parent, source) {
     let node;
     if (token.startsWith('[')) { const close = token.indexOf(']('); node = document.createElement('a'); node.href = token.slice(close + 2, -1); node.target = '_blank'; node.rel = 'noopener noreferrer'; node.textContent = token.slice(1, close); }
     else if (token.startsWith('`')) { node = document.createElement('code'); node.textContent = token.slice(1, -1); }
-    else if (token.startsWith('**') || token.startsWith('__')) { node = document.createElement('strong'); node.textContent = token.slice(2, -2); }
-    else if (token.startsWith('~~')) { node = document.createElement('del'); node.textContent = token.slice(2, -2); }
-    else if (token.startsWith('*') || token.startsWith('_')) { node = document.createElement('em'); node.textContent = token.slice(1, -1); }
+    else if (token.startsWith('**') || token.startsWith('__')) { node = document.createElement('strong'); appendInlineMarkdown(node, token.slice(2, -2)); }
+    else if (token.startsWith('~~')) { node = document.createElement('del'); appendInlineMarkdown(node, token.slice(2, -2)); }
+    else if (token.startsWith('*') || token.startsWith('_')) { node = document.createElement('em'); appendInlineMarkdown(node, token.slice(1, -1)); }
     else {
       const cleanUrl = token.replace(/[),.;!?]+$/, '');
       const suffix = token.slice(cleanUrl.length);
