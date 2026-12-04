@@ -301,6 +301,13 @@ struct CaptureBounds {
     display_height: u32,
     preview_width: u32,
     preview_height: u32,
+    // Area of the display this capture covers, in display pixels relative to
+    // the display origin. A full capture covers the whole display; a zoom
+    // capture covers only the cropped region.
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
     captured_at: Instant,
 }
 
@@ -797,6 +804,7 @@ fn operator_display(app: &AppHandle, selected: Option<u32>) -> Result<Monitor, S
 fn capture_screen_data(
     app: &AppHandle,
     monitor_id: Option<u32>,
+    region: Option<[u32; 4]>,
     state: &AgentState,
 ) -> Result<ScreenCapture, String> {
     require_computer_control(state)?;
@@ -815,14 +823,55 @@ fn capture_screen_data(
     let scale = (1600.0_f64 / source_width as f64)
         .min(1100.0_f64 / source_height as f64)
         .min(1.0);
-    let pw = ((source_width as f64 * scale).round() as u32).max(1);
-    let ph = ((source_height as f64 * scale).round() as u32).max(1);
-    let preview = if (pw, ph) == (source_width, source_height) { image } else { xcap::image::imageops::resize(
-        &image,
-        pw,
-        ph,
-        xcap::image::imageops::FilterType::Triangle,
-    ) };
+    let full_pw = ((source_width as f64 * scale).round() as u32).max(1);
+    let full_ph = ((source_height as f64 * scale).round() as u32).max(1);
+    // `region` is [x, y, width, height] in the coordinates of a full-screen
+    // preview. A zoom crops the native-resolution image, so small text and
+    // icons stay readable instead of being shrunk with the rest of the screen.
+    let (preview, pw, ph, crop) = match region {
+        None => {
+            let preview = if (full_pw, full_ph) == (source_width, source_height) { image } else { xcap::image::imageops::resize(
+                &image,
+                full_pw,
+                full_ph,
+                xcap::image::imageops::FilterType::Triangle,
+            ) };
+            (preview, full_pw, full_ph, (0u32, 0u32, d_width, d_height))
+        }
+        Some([rx, ry, rw, rh]) => {
+            if rw < 16 || rh < 16 {
+                return Err("The zoom region must be at least 16 by 16 preview pixels.".into());
+            }
+            if rx >= full_pw || ry >= full_ph {
+                return Err(format!(
+                    "The zoom region starts outside the screen. Valid x is 0 through {}, and y is 0 through {}.",
+                    full_pw - 1,
+                    full_ph - 1
+                ));
+            }
+            let rw = rw.min(full_pw - rx);
+            let rh = rh.min(full_ph - ry);
+            let sx = ((rx as f64 * source_width as f64 / full_pw as f64).round() as u32).min(source_width - 1);
+            let sy = ((ry as f64 * source_height as f64 / full_ph as f64).round() as u32).min(source_height - 1);
+            let sw = ((rw as f64 * source_width as f64 / full_pw as f64).round() as u32).max(1).min(source_width - sx);
+            let sh = ((rh as f64 * source_height as f64 / full_ph as f64).round() as u32).max(1).min(source_height - sy);
+            let cropped = xcap::image::imageops::crop_imm(&image, sx, sy, sw, sh).to_image();
+            let zoom = (1000.0_f64 / sw as f64).min(800.0_f64 / sh as f64).min(2.0);
+            let zw = ((sw as f64 * zoom).round() as u32).max(1);
+            let zh = ((sh as f64 * zoom).round() as u32).max(1);
+            let zoomed = if (zw, zh) == (sw, sh) { cropped } else { xcap::image::imageops::resize(
+                &cropped,
+                zw,
+                zh,
+                xcap::image::imageops::FilterType::Lanczos3,
+            ) };
+            let dx = ((rx as f64 * d_width as f64 / full_pw as f64).round() as u32).min(d_width.saturating_sub(1));
+            let dy = ((ry as f64 * d_height as f64 / full_ph as f64).round() as u32).min(d_height.saturating_sub(1));
+            let dw = ((rw as f64 * d_width as f64 / full_pw as f64).round() as u32).max(1).min(d_width - dx);
+            let dh = ((rh as f64 * d_height as f64 / full_ph as f64).round() as u32).max(1).min(d_height - dy);
+            (zoomed, zw, zh, (dx, dy, dw, dh))
+        }
+    };
     #[cfg(windows)]
     let screen_text = read_screen_text(&preview).unwrap_or_default();
     #[cfg(not(windows))]
@@ -845,6 +894,10 @@ fn capture_screen_data(
         display_height: d_height,
         preview_width: pw,
         preview_height: ph,
+        crop_x: crop.0,
+        crop_y: crop.1,
+        crop_w: crop.2,
+        crop_h: crop.3,
         captured_at: Instant::now(),
     });
     Ok(ScreenCapture {
@@ -869,7 +922,7 @@ async fn capture_screen(
 ) -> Result<ScreenCapture, String> {
     let mut state = state.inner().clone();
     state.turn_id = turn_id;
-    tauri::async_runtime::spawn_blocking(move || capture_screen_data(&app, monitor_id, &state))
+    tauri::async_runtime::spawn_blocking(move || capture_screen_data(&app, monitor_id, None, &state))
         .await
         .map_err(|e| format!("Screen capture worker stopped unexpectedly: {e}"))?
 }
@@ -959,16 +1012,16 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
     // Map the center of each preview pixel into physical desktop pixels. The
     // screenshot image size may differ from the monitor's native dimensions
     // under DPI scaling, so use the validated display geometry for the cursor.
-    let x_offset = (((px as f64 + 0.5) * bounds.display_width as f64
+    let x_offset = (((px as f64 + 0.5) * bounds.crop_w as f64
         / bounds.preview_width as f64)
         .floor() as u32)
-        .min(bounds.display_width.saturating_sub(1)) as i32;
-    let y_offset = (((py as f64 + 0.5) * bounds.display_height as f64
+        .min(bounds.crop_w.saturating_sub(1)) as i32;
+    let y_offset = (((py as f64 + 0.5) * bounds.crop_h as f64
         / bounds.preview_height as f64)
         .floor() as u32)
-        .min(bounds.display_height.saturating_sub(1)) as i32;
-    let x = bounds.x + x_offset;
-    let y = bounds.y + y_offset;
+        .min(bounds.crop_h.saturating_sub(1)) as i32;
+    let x = bounds.x + bounds.crop_x as i32 + x_offset;
+    let y = bounds.y + bounds.crop_y as i32 + y_offset;
     // Consume the screenshot only once every request check has passed.
     let mut latest = state.latest_capture.lock()
         .map_err(|_| "Desktop control is unavailable.".to_string())?;
@@ -1109,11 +1162,27 @@ fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState) -> Resu
             selected.map_err(|e| format!("Could not select existing text: {e}"))?;
         }
         require_computer_control(state)?;
-        enigo
-            .text(text)
-            .map_err(|e| format!("Could not type into the focused control: {e}"))?;
+        if cfg!(windows) && text.contains(['\n', '\t', '\r']) {
+            // Rapid Unicode packets spanning a Return can corrupt multiline
+            // input in Windows Notepad even when SendInput accepts the batch.
+            for character in text.chars() {
+                require_computer_control(state)?;
+                let (result, pause_ms) = match character {
+                    '\r' => continue,
+                    '\n' => (enigo.key(Key::Return, Direction::Click), 35),
+                    '\t' => (enigo.key(Key::Tab, Direction::Click), 35),
+                    _ => (enigo.text(character.encode_utf8(&mut [0; 4])), 30),
+                };
+                result.map_err(|e| format!("Could not type into the focused control: {e}"))?;
+                std::thread::sleep(Duration::from_millis(pause_ms));
+            }
+        } else {
+            enigo.text(text).map_err(|e| {
+                format!("Could not type into the focused control: {e}")
+            })?;
+        }
         return Ok(format!(
-            "Typed {} characters into the focused control.",
+            "Sent {} characters as keyboard input. Verify the actual text before reporting success.",
             text.chars().count()
         ));
     }
@@ -1280,6 +1349,23 @@ fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
             .FindAll(TreeScope_Children, &condition)
             .map_err(|e| format!("Could not list desktop windows: {e}"))?;
         let mut output = String::from("Windows UI Automation. Use the exact name, window_title, and control_type for actionable controls. Text entries are for reading. For duplicate controls, use a fresh screenshot and the shown match_index.\n");
+        let foreground = GetForegroundWindow();
+        if let Ok(window) = automation.ElementFromHandle(foreground) {
+            let title = window.CurrentName().map(|name| name.to_string()).unwrap_or_default();
+            let matches_target = window_filter.is_none_or(|filter| {
+                title.to_lowercase().contains(&filter.trim().to_lowercase())
+            });
+            if matches_target {
+                output.push_str(&format!("Foreground window: {}\n", title.chars().take(160).collect::<String>()));
+                if let Ok(focused) = automation.GetFocusedElement() {
+                    let role = focused.CurrentControlType().map(|kind| control_role(kind.0)).unwrap_or("Control");
+                    let name = focused.CurrentName().map(|name| name.to_string()).unwrap_or_default();
+                    output.push_str(&format!("Keyboard focus: {role} {}\n", name.chars().take(180).collect::<String>()));
+                }
+            } else {
+                output.push_str("The requested window is not in the foreground. Keyboard input would go elsewhere.\n");
+            }
+        }
         let mut name_indexes: HashMap<(String, String, String), usize> = HashMap::new();
         let mut visible_text = std::collections::HashSet::new();
         let mut count = 0;
@@ -1942,7 +2028,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{"name":"click_element","description":"FASTEST way to activate one exact, visible, enabled control by its accessible name using native Windows UI Automation. No screenshot or mouse coordinates needed. If the name is ambiguous, use inspect_desktop then click_ui_element with the exact window, control type, and match index. If the control has no safe accessibility action, use a fresh screenshot and click_mouse.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"app":{"type":"string","maxLength":80}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"search_web","description":"Search public web results without opening a browser. Sends the public query to the configured search provider and returns snippets and links. Do not include private information.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"focus_app","description":"Focus an open app by window title. For a request to open an app, pass its exact Start menu name and set launch_if_closed. Inspect the new window after a launch request.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80},"launch_if_closed":{"type":"boolean"}},"required":["app"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"focus_app","description":"Focus an open app by window title. To open a known local folder directly in Windows File Explorer, pass app='File Explorer' and folder_path. For other app launches, pass the exact Start menu name and set launch_if_closed. Inspect the resulting window to verify it opened.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80},"launch_if_closed":{"type":"boolean"},"folder_path":{"type":"string","description":"Existing local drive directory, only for File Explorer."}},"required":["app"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_elements","description":"List up to 40 named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Orbit looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
@@ -1950,7 +2036,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file (maximum 512 KB). Relative paths start from the user's home directory. Ask for only files needed for the task.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"run_terminal","description":"Run a command in the current operating system's shell as the current user. The default working directory is the user's home folder. Commands may access files outside any project and use the network. Choose a short, precise command when it is the quickest reliable route. The user reviews each command unless Full access is active.","parameters":{"type":"object","properties":{"command":{"type":"string"},"working_directory":{"type":"string"}},"required":["command"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"capture_screen","description":"Read a display. Set text_only for text, labels or explicit coordinates to skip image processing when OCR succeeds. Omit it for visual layout, icons, or ambiguous controls.","parameters":{"type":"object","properties":{"monitor_id":{"type":"integer"},"text_only":{"type":"boolean"}},"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"capture_screen","description":"Read a display. Set text_only for text, labels or explicit coordinates to skip image processing when OCR succeeds. Omit it for visual layout, icons, or ambiguous controls. To read small text or tiny icons, set region to [x, y, width, height] in the latest full screenshot preview coordinates: you get that area at full detail with a new capture_id, and clicks use the zoomed image coordinates.","parameters":{"type":"object","properties":{"monitor_id":{"type":"integer"},"text_only":{"type":"boolean"},"region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"move_mouse","description":"Move the mouse to preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
@@ -1969,7 +2055,7 @@ fn relevant_tool_definitions(messages: &[Value]) -> Vec<Value> {
         if message.get("role").and_then(Value::as_str) != Some("user") { return None; }
         message.get("content").and_then(Value::as_str).map(str::to_owned)
     }).take(4).collect::<Vec<_>>().join(" ").to_lowercase();
-    let desktop = ["desktop", "screen", "screenshot", "window", "mouse", "click", "keyboard", "browser", "website", "youtube", "spotify", "calendar", "button", "tab", "music", "song", "play", "watch", "settings", "setting", "theme", "appearance", "light mode", "dark mode", "color scheme", "launch app", "open app", "open ", "launch ", "start ", "focus ", "press key", "type into"]
+    let desktop = ["gui", "desktop", "screen", "screenshot", "window", "mouse", "click", "keyboard", "browser", "website", "youtube", "spotify", "calendar", "button", "tab", "music", "song", "play", "watch", "settings", "setting", "theme", "appearance", "light mode", "dark mode", "color scheme", "launch app", "open app", "open ", "launch ", "start ", "focus ", "press key", "type into"]
         .iter().any(|term| request.contains(term))
         || request.contains("toggle")
         || (request.contains("turn ") && (request.contains(" on") || request.contains(" off")));
@@ -1995,12 +2081,13 @@ async fn agent_chat(
     messages: Vec<Value>,
     generation: Option<GenerationSettings>,
     turn_id: Option<u64>,
+    excluded_tools: Option<Vec<String>>,
     state: State<'_, AgentState>,
 ) -> Result<AgentReply, String> {
     tokio::select! {
         biased;
         _ = state.wait_for_stop(turn_id) => Err("Stopped by user.".into()),
-        result = agent_chat_inner(endpoint, model, messages, generation) => result,
+        result = agent_chat_inner(endpoint, model, messages, generation, excluded_tools.unwrap_or_default()) => result,
     }
 }
 
@@ -2009,11 +2096,27 @@ async fn agent_chat_inner(
     model: String,
     messages: Vec<Value>,
     generation: Option<GenerationSettings>,
+    excluded_tools: Vec<String>,
 ) -> Result<AgentReply, String> {
     if model.trim().is_empty() || messages.is_empty() {
         return Err("Choose a model and enter a message first.".into());
     }
-    let tools = relevant_tool_definitions(&messages);
+    let mut tools = relevant_tool_definitions(&messages);
+    tools.retain(|tool| {
+        !tool.pointer("/function/name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| excluded_tools.iter().any(|excluded| excluded == name))
+    });
+    // Optional: LOCAL_ORBIT_COMPACT_TOOLS=1 shortens tool descriptions to save
+    // context on small-context local models (for example 4K to 8K).
+    if std::env::var("LOCAL_ORBIT_COMPACT_TOOLS").is_ok_and(|v| v == "1") {
+        for tool in tools.iter_mut() {
+            if let Some(Value::String(text)) = tool.pointer_mut("/function/description") {
+                let first = text.split_inclusive(". ").next().unwrap_or(text.as_str());
+                *text = first.chars().take(180).collect();
+            }
+        }
+    }
     let url = api_url(&endpoint, "chat/completions")?;
     let mut body = json!({"model":model,"messages":messages,"tools":tools,"tool_choice":"auto","stream":false});
     if let Some(settings) = generation { settings.apply_to(&mut body)?; }
@@ -2179,7 +2282,7 @@ fn run_terminal_command(root: &Path, command: &str, state: &AgentState) -> Resul
     state.require_running_turn()?;
     #[cfg(windows)]
     let wrapped_command = format!(
-        "$ErrorActionPreference = 'Stop'\n& {{\n{}\n}}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}\nexit 0",
+        "$ErrorActionPreference = 'Stop'\n{}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}\nexit 0",
         command
     );
     #[cfg(windows)]
@@ -2323,6 +2426,34 @@ fn execute_agent_tool_inner(
             if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
                 return Err("Provide an app name of up to 80 characters.".into());
             }
+            if let Some(folder) = args.get("folder_path").and_then(Value::as_str) {
+                if !name.eq_ignore_ascii_case("File Explorer") {
+                    return Err("Only File Explorer supports opening a folder by path.".into());
+                }
+                #[cfg(windows)]
+                {
+                    let path = resolve_user_path(folder)?;
+                    let path_text = path.to_str().ok_or("The folder path is not valid Unicode.")?;
+                    let path_text = path_text.strip_prefix(r"\\?\").unwrap_or(path_text);
+                    if !matches!(path_text.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..])
+                        || !path.is_dir()
+                    {
+                        return Err("Use an existing folder on a local Windows drive.".into());
+                    }
+                    let operation: Vec<u16> = "explore\0".encode_utf16().collect();
+                    let path_wide: Vec<u16> = path_text.encode_utf16().chain([0]).collect();
+                    require_computer_control(state)?;
+                    let result = unsafe {
+                        ShellExecuteW(None, PCWSTR(operation.as_ptr()), PCWSTR(path_wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+                    };
+                    if result.0 as usize <= 32 {
+                        return Err(format!("Windows could not open the folder in File Explorer (code {}).", result.0 as usize));
+                    }
+                    return Ok(format!("Requested File Explorer to open '{path_text}'. Inspect its window to verify the folder and contents."));
+                }
+                #[cfg(not(windows))]
+                return Err("Opening a folder in File Explorer is available only on Windows.".into());
+            }
             let launch = args.get("launch_if_closed").and_then(Value::as_bool).unwrap_or(false);
             let result = focus_desktop_window(name, state);
             #[cfg(windows)]
@@ -2396,7 +2527,21 @@ if ($exact.Count -eq 1) {{
                 .get("monitor_id")
                 .and_then(Value::as_u64)
                 .map(|n| n as u32);
-            let capture = capture_screen_data(app, monitor_id, state)?;
+            let region = match args.get("region") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(items)) if items.len() == 4 => {
+                    let mut parts = [0u32; 4];
+                    for (slot, item) in parts.iter_mut().zip(items) {
+                        *slot = item
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or("region must be four non-negative integers: [x, y, width, height].")?;
+                    }
+                    Some(parts)
+                }
+                Some(_) => return Err("region must be four integers: [x, y, width, height].".into()),
+            };
+            let capture = capture_screen_data(app, monitor_id, region, state)?;
             serde_json::to_string(&capture)
                 .map(|json| format!("__LOCAL_ORBIT_SCREEN__{json}"))
                 .map_err(|_| "Could not prepare the screen capture.".into())
@@ -2583,6 +2728,7 @@ pub fn run() {
             .skip_taskbar(true)
             .resizable(false)
             .focused(false)
+            .focusable(false)
             .visible(false)
             .build()?;
             overlay.set_ignore_cursor_events(true)?;
