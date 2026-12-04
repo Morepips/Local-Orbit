@@ -333,6 +333,9 @@ struct ScreenCapture {
     height: u32,
     data_url: String,
     screen_text: String,
+    // Set when the image cannot be used for mouse actions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -812,7 +815,19 @@ fn capture_screen_data(
     state: &AgentState,
 ) -> Result<ScreenCapture, String> {
     require_computer_control(state)?;
-    let window = window_title.map(|title| front_window_rect(title, state)).transpose()?;
+    let window = match window_title {
+        None => None,
+        Some(title) => match front_window_rect(title, state) {
+            Ok(rect) => Some(rect),
+            // Windows can refuse to change the front window. Reading the window
+            // still works, so capture it where it is.
+            Err(error) => {
+                require_computer_control(state)?;
+                return capture_background_window(title, region, state)
+                    .map_err(|fallback| format!("{error} Reading it in place also failed: {fallback}"));
+            }
+        },
+    };
     let active = *state.active_monitor.lock().map_err(|_| "Desktop control is unavailable.")?;
     // A window capture follows the window to whichever display holds its center.
     let window_monitor = match (window, monitor_id) {
@@ -856,14 +871,7 @@ fn capture_screen_data(
         };
         xcap::image::imageops::resize(&cropped, pw, ph, filter)
     };
-    #[cfg(windows)]
-    let screen_text = read_screen_text(&preview).unwrap_or_default();
-    #[cfg(not(windows))]
-    let screen_text = String::new();
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    xcap::image::DynamicImage::ImageRgba8(preview)
-        .write_to(&mut bytes, xcap::image::ImageFormat::Png)
-        .map_err(|e| format!("Could not encode the display preview: {e}"))?;
+    let (data_url, screen_text) = encode_preview(preview)?;
     let capture_id = state.capture_sequence.fetch_add(1, Ordering::Relaxed) + 1;
     require_computer_control(state)?;
     *state
@@ -889,11 +897,73 @@ fn capture_screen_data(
         monitor_id: d_id,
         width: pw,
         height: ph,
-        data_url: format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
-        ),
+        data_url,
         screen_text,
+        note: None,
+    })
+}
+
+/// Encode a preview as a data URL and read any text in it.
+fn encode_preview(preview: xcap::image::RgbaImage) -> Result<(String, String), String> {
+    #[cfg(windows)]
+    let screen_text = read_screen_text(&preview).unwrap_or_default();
+    #[cfg(not(windows))]
+    let screen_text = String::new();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    xcap::image::DynamicImage::ImageRgba8(preview)
+        .write_to(&mut bytes, xcap::image::ImageFormat::Png)
+        .map_err(|e| format!("Could not encode the display preview: {e}"))?;
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+    );
+    Ok((data_url, screen_text))
+}
+
+/// Capture one window's own contents, even when other windows cover it. The
+/// result is for reading only, so any earlier capture stops being clickable.
+fn capture_background_window(
+    title_filter: &str,
+    region: Option<[u32; 4]>,
+    state: &AgentState,
+) -> Result<ScreenCapture, String> {
+    let windows = xcap::Window::all().map_err(|e| e.to_string())?;
+    let find = |filter: &str| {
+        let wanted = filter.to_lowercase();
+        windows.iter().find(|window| {
+            !window.is_minimized().unwrap_or(true)
+                && window.title().is_ok_and(|title| title.to_lowercase().contains(&wanted))
+        })
+    };
+    let window = find(title_filter)
+        .or_else(|| tools::app_name_from_title(title_filter).and_then(find))
+        .ok_or("No visible window matched. It may be minimized.")?;
+    let image = window.capture_image().map_err(|e| e.to_string())?;
+    let size = (image.width(), image.height());
+    // Some apps return a single flat color instead of their contents.
+    let first = image.pixels().next().copied();
+    if image.pixels().all(|pixel| Some(*pixel) == first) {
+        return Err("The window returned a blank image.".into());
+    }
+    let plan = tools::plan_capture(size, size, (0, 0, size.0, size.1), region)?;
+    let (x, y, w, h) = plan.source;
+    let cropped = xcap::image::imageops::crop_imm(&image, x, y, w, h).to_image();
+    let (width, height) = plan.preview;
+    let preview = xcap::image::imageops::resize(&cropped, width, height, xcap::image::imageops::FilterType::Lanczos3);
+    let (data_url, screen_text) = encode_preview(preview)?;
+    require_computer_control(state)?;
+    *state
+        .latest_capture
+        .lock()
+        .map_err(|_| "Desktop control is unavailable.".to_string())? = None;
+    Ok(ScreenCapture {
+        capture_id: state.capture_sequence.fetch_add(1, Ordering::Relaxed) + 1,
+        monitor_id: window.current_monitor().and_then(|monitor| monitor.id()).unwrap_or(0),
+        width,
+        height,
+        data_url,
+        screen_text,
+        note: Some("This window is not in front. The image is for reading only: do not click from it.".into()),
     })
 }
 
@@ -1208,7 +1278,8 @@ fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState) -> Resu
                 .get("match_index")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
-            click_accessible_element(target_name, window_title, control_type, match_index, true, state)?;
+            click_accessible_element(target_name, window_title, control_type, match_index, true, state)
+                .map_err(|error| format!("{error} If the right field already has keyboard focus, call type_text again without target_name."))?;
         }
         require_computer_control(state)?;
         let clear_first = args
