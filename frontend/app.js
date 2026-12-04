@@ -295,7 +295,7 @@ function forbidsWebLookup(text) {
 function requestNeedsWebLookup(text, previousRequest = '') {
   if (forbidsWebLookup(text)) return false;
   if (/\b(?:browse|search|look up)\s+(?:on\s+)?(?:the\s+)?(?:web|internet|online)\b|\blook up .+\bonline\b/i.test(text)) return true;
-  if (isLocalInformationRequest(text) || isProcessListRequest(text)
+  if (isLocalInformationRequest(text) || isProcessListRequest(text) || /\b[a-z]:[\\/]/i.test(text)
       || /^(?:please\s+)?(?:open|install|download|run|launch|save|export|send|post|edit|delete|update|play)\b/i.test(text)) return false;
   if (!/^(?:what (?:is|are)|explain|define)\s+(?:a |an |the )?(?:stock price|exchange rates?|injury report|weather forecast|software versions?|release notes)\s*(?:\?|$)/i.test(text)) {
     if (/\b(?:weather (?:forecast|in|for)|live scores?|breaking news|exchange rate (?:for|between)|stock price|injury reports?)\b/i.test(text)
