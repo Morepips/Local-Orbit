@@ -1429,9 +1429,9 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     if (screenContext) messages.push(screenContext);
     roundsWithoutProgress = madeProgress ? 0 : roundsWithoutProgress + 1;
     const toolStates = [...toolGroup.items.querySelectorAll('.tool-activity-status')].map((item) => item.textContent);
-    const allCompleted = toolStates.length === toolGroup.calls.length && toolStates.every((state) => state === 'Completed');
-    const needsAttention = toolStates.length !== toolGroup.calls.length || toolStates.some((state) => state === 'Failed' || state === 'Denied');
-    const actionCount = toolGroup.calls.length;
+    const allCompleted = toolStates.length > 0 && toolStates.every((state) => state === 'Completed');
+    const needsAttention =  toolStates.some((state) => state === 'Failed' || state === 'Denied');
+    const actionCount = toolStates.length || toolGroup.calls.length;
     const commandCount = toolGroup.calls.filter((call) => isShellTool(call.function.name)).length;
     const usedBrowser = toolGroup.calls.some((call) => ['open_spotify', 'open_youtube'].includes(call.function.name));
     const failedCard = toolGroup.items.querySelector('.tool-activity.failed');
@@ -1694,7 +1694,7 @@ function renderAssistantMarkdown(bubble, source) {
     const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
     const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
     if (unordered || ordered) {
-      flushParagraph(); const isOrdered = Boolean(ordered); const list = document.createElement(isOrdered ? 'ol' : 'ul');
+      flushParagraph(); const isOrdered = Boolean(ordered); const list = document.createElement(isOrdered ? 'ol' : 'ul'); if (isOrdered) { const first = Number(line.match(/^\s*(\d+)/)[1]); if (first > 1) list.start = first; }
       while (index < lines.length) {
         const item = lines[index].match(isOrdered ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/);
         if (!item) break;
