@@ -2192,6 +2192,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file (maximum 512 KB). Relative paths start from the user's home directory. Ask for only files needed for the task.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"edit_file","description":"Change one part of an existing text file without rewriting the rest. old_text must match exactly once. Relative paths start from the user's home directory. The user reviews each edit unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"wait_for_window","description":"Wait until a window whose title contains the given text appears, up to a timeout in seconds (default 10, max 30). Use it after opening an app and before typing or clicking. Returns whether it appeared.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"timeout_secs":{"type":"integer","minimum":1,"maximum":30}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"find_files","description":"Search a folder and its subfolders by part of a file name, by text inside files, or both. Returns up to 50 matches. Use the narrowest folder that fits.","parameters":{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string","maxLength":120},"text":{"type":"string","maxLength":200}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"run_terminal","description":"Run a command in the current operating system's shell as the current user. The default working directory is the user's home folder. Commands may access files outside any project and use the network. Choose a short, precise command when it is the quickest reliable route. The user reviews each command unless Full access is active.","parameters":{"type":"object","properties":{"command":{"type":"string"},"working_directory":{"type":"string"}},"required":["command"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"capture_screen","description":"Read a display, or only one app window when window_title is set. Prefer window_title when the task is about one app. Set text_only for text, labels or explicit coordinates to skip image processing when OCR succeeds. Omit it for visual layout, icons, or ambiguous controls. To read small text or tiny icons, set region to [x, y, width, height] in the preview coordinates of the full screenshot, or of that window's screenshot when window_title is also set: you get that area at full detail with a new capture_id, and clicks use the zoomed image coordinates.","parameters":{"type":"object","properties":{"monitor_id":{"type":"integer"},"window_title":{"type":"string"},"text_only":{"type":"boolean"},"region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4}},"additionalProperties":false}}}),
@@ -2816,6 +2817,22 @@ if ($exact.Count -eq 1) {{
                 .map_err(|e| format!("Could not write the file: {e}"))?;
             Ok(format!("Edited {path}."))
         }
+        "wait_for_window" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("A window name is required.")?;
+            let seconds = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(10)
+                .min(30);
+            if wait_tool::wait_for_window_or_control(name, seconds)? {
+                Ok(format!("Found a window matching \"{name}\"."))
+            } else {
+                Ok(format!("No window matching \"{name}\" appeared within {seconds} seconds."))
+            }
+        }
         "find_files" => {
             let path = args
                 .get("path")
@@ -3096,3 +3113,5 @@ async fn detect_local_servers() -> Result<Vec<Value>, String> {
 fn local_ai_error(e: &reqwest::Error) -> String {
     if e.is_connect() { "Could not reach local AI: no model is running at that address. Start your local server, or tap Connect a model.".to_string() } else { format!("Could not reach local AI: {e:?}") }
 }
+
+mod wait_tool;
