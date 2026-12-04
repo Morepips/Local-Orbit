@@ -2,16 +2,17 @@
 const overlayApi = window.__TAURI__;
 const pointer = document.getElementById('pointer');
 let pointerAnimation;
-function showPointer({ x, y, clicked }) {
+function showPointer({ x, y, phase }) {
   pointerAnimation?.cancel();
   pointer.style.left = `${x * 100}%`;
   pointer.style.top = `${y * 100}%`;
-  pointer.classList.toggle('clicked', clicked);
+  pointer.classList.toggle('clicked', phase === 'click');
   pointerAnimation = pointer.animate([
-    { opacity: 1, offset: 0 },
-    { opacity: 1, offset: 0.75 },
-    { opacity: 0, offset: 1 },
-  ], { duration: 950 });
+    { opacity: 1, transform: 'translate(-50%, -50%) scale(0.82)', offset: 0 },
+    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.25 },
+    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.75 },
+    { opacity: 0, transform: 'translate(-50%, -50%) scale(1.25)', offset: 1 },
+  ], { duration: phase === 'target' ? 700 : 1200 });
 }
 function renderOverlay(state) {
   if (!state || typeof state !== 'object') return;

@@ -42,14 +42,26 @@ kbd {
 
 #pointer {
   position: fixed;
-  width: 42px;
-  height: 42px;
+  width: 48px;
+  height: 48px;
   transform: translate(-50%, -50%);
   border: 3px solid var(--accent);
   border-radius: 50%;
   box-shadow: 0 0 0 2px #111, inset 0 0 0 1px #111, 0 0 12px #111;
   opacity: 0;
   pointer-events: none;
+}
+
+#pointer::after {
+  content: "";
+  position: absolute;
+  inset: 50% auto auto 50%;
+  width: 6px;
+  height: 6px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px #111;
 }
 
 #pointer.clicked {

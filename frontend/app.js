@@ -780,7 +780,7 @@ function createToolCard(call, needsApproval, container = null) {
   const screenReadAction = ['capture_screen', 'inspect_desktop'].includes(call.function.name);
   const visualAction = ['capture_screen', 'inspect_desktop', 'focus_app', 'click_element', 'click_ui_element', 'move_mouse', 'click_mouse', 'scroll_mouse', 'type_text', 'press_key', 'hotkey'].includes(call.function.name);
   const verifyMouseAction = observeAfterAction && ['click_mouse', 'scroll_mouse'].includes(call.function.name);
-  const overlayToken = visualAction ? ++mouseOverlayToken : 0;
+  if (visualAction) mouseOverlayToken += 1;
   const mouseOverlayAccent = getComputedStyle(document.body).getPropertyValue('--accent').trim();
   const mouseOverlayLabel = ({ focus_app: 'Focusing app', click_element: 'Clicking a control', move_mouse: 'Moving pointer', click_mouse: 'Clicking on desktop', scroll_mouse: 'Scrolling desktop', capture_screen: 'Reading screen', inspect_desktop: 'Inspecting screen controls', list_elements: 'Inspecting app controls', click_ui_element: 'Using screen controls', type_text: 'Typing on screen', press_key: 'Using keyboard', hotkey: 'Using keyboard' })[call.function.name] || 'Using desktop';
   let overlayVisible = false;
@@ -790,7 +790,7 @@ function createToolCard(call, needsApproval, container = null) {
     if (failed) { card.open = true; card.classList.add('failed'); }
   };
   try {
-    if (visualAction && call.function.name !== 'capture_screen') {
+    if (visualAction) {
       await invoke('set_mouse_overlay', { active: true, action: mouseOverlayLabel, accent: mouseOverlayAccent, turnId: generation }).catch((error) => addActivity('Mouse indicator could not be shown: ' + String(error)));
       overlayVisible = true;
     }
@@ -804,13 +804,8 @@ function createToolCard(call, needsApproval, container = null) {
       const note = document.createElement('pre'); note.className = 'tool-output'; note.textContent = noteText; addCopyButton(note, noteText); content.append(note);
       return 'Stopped by user after the current action returned.';
     }
-    if (call.function.name === 'move_mouse' || call.function.name === 'click_mouse') {
+    if (['move_mouse', 'click_mouse', 'click_element', 'click_ui_element'].includes(call.function.name)) {
       lastPointerFeedbackAt = performance.now();
-    }
-    if (call.function.name === 'capture_screen') {
-      await invoke('set_mouse_overlay', { active: true, action: mouseOverlayLabel, accent: mouseOverlayAccent, turnId: generation }).catch(() => {});
-      overlayVisible = true;
-      if (generation !== conversationGeneration) return 'Stopped by user after the capture.';
     }
     if (call.function.name === 'capture_screen' && !desktopEnabled) {
       setStatus('Stopped');
@@ -856,15 +851,8 @@ function createToolCard(call, needsApproval, container = null) {
     if (desktopAction && /timed out after/.test(String(error))) pauseForUncertainDesktopAction(activeAssistantPlaceholder, error);
     return result;
   } finally {
-    if (visualAction && overlayVisible && overlayToken === mouseOverlayToken) {
-      setTimeout(() => {
-        if (overlayToken === mouseOverlayToken && generation === conversationGeneration && busy) {
-          invoke('set_mouse_overlay', { active: true, action: 'Thinking about the next step', accent: mouseOverlayAccent, turnId: generation }).catch(() => {});
-        }
-      }, 450);
-      setTimeout(() => {
-        if (overlayToken === mouseOverlayToken) invoke('set_mouse_overlay', { active: false, action: '', accent: '', turnId: generation }).catch(() => {});
-      }, 45000);
+    if (overlayVisible && generation === conversationGeneration && busy) {
+      await invoke('set_mouse_overlay', { active: true, action: 'Choosing the next step', accent: mouseOverlayAccent, turnId: generation }).catch(() => {});
     }
   }
 }function appendFreshScreenContext(call, capture, toolResult, note, includeImage) {
@@ -991,7 +979,7 @@ async function runAgent(placeholder, generation) {
     `Relative paths start in ${homeDirectory}. Follow the current request over saved skills or memory.${learningPrompt(currentRequest)}${profilePrompt()}`,
   ];
   if (isProcessRequest) rules.push('The user asks about processes or apps running on this computer. Use a read-only command appropriate to the current operating system and report only useful results.');
-  if (needsDesktop && !isProcessRequest) rules.push('For a GUI task, use the built-in desktop tools first. When asked to open an app, call focus_app with its exact Start menu name and launch_if_closed. For an already-open app, start with inspect_desktop using the target window title. Use the exact accessible names and window title from that inspection. For a short sequence of visible, unambiguous buttons in the same window, send ordered click_ui_element calls together with control_type Button and omit match_index for unique controls. Follow the clicks with one inspect_desktop to verify the result. Use one action at a time if a step opens a dialog or changes the target. Keep commentary short and start with a tool call. Named accessibility actions can work even when Windows denies focusing an already-open window. After a focus denial, try the target window\'s named controls without repeating focus. If mouse or keyboard input requires the target in front and it is not, ask the user to bring it forward. When accessibility does not expose the target, use capture_screen. Set text_only for reading labels or moving to explicit preview coordinates. Request the image for icons, layout, or ambiguous targets. Call click_mouse directly with coordinates from that capture when a click is needed; click_mouse already moves the pointer. Use the post-click image when supplied and stop when the requested result is confirmed. Use built-in screen capture for images, never shell scripts, temporary screenshot files, or read_file. Use a direct OS command only when the user requests it or the outcome is a system operation that does not require a GUI.');
+  if (needsDesktop && !isProcessRequest) rules.push('For a GUI task, use the built-in desktop tools first. When asked to open an app, call focus_app with its exact Start menu name and launch_if_closed. When the request or a recent inspection identifies an exact control and its window, try click_element with that name and app first. If the target is unknown, ambiguous, or the first named action fails, use inspect_desktop scoped to the window. Use the exact accessible names and window title from that inspection. For a short sequence of visible, unambiguous buttons in the same window, send ordered click_ui_element calls together with control_type Button and omit match_index for unique controls. Follow the clicks with one inspect_desktop to verify the result. Use one action at a time if a step opens a dialog or changes the target. Keep commentary short and start with a tool call. Named accessibility actions can work even when Windows denies focusing an already-open window. After a focus denial, try the target window\'s named controls without repeating focus. If mouse or keyboard input requires the target in front and it is not, ask the user to bring it forward. When accessibility does not expose the target, use capture_screen. Set text_only for reading labels or moving to explicit preview coordinates. Request the image for icons, layout, or ambiguous targets. Call click_mouse directly with preview pixel coordinates from that capture; it already moves the pointer. Use the capture dimensions to convert any normalized coordinates. Never add a separate move_mouse call before a click. Use the post-click image when supplied and stop when the requested result is confirmed. Use built-in screen capture for images, never shell scripts, temporary screenshot files, or read_file. Use a direct OS command only when the user requests it or the outcome is a system operation that does not require a GUI.');
   if (needsWebLookup) rules.push(
     'Use search_web for current public information. Keep private information out of search queries.',
     statisticsGuidance,
@@ -1474,7 +1462,7 @@ async function sendMessage() {
       $('activityStatus').classList.remove('working');
       $('composerWrap').classList.remove('is-working');
       const overlayToken = ++mouseOverlayToken;
-      const feedbackRemaining = Math.max(0, 950 - (performance.now() - lastPointerFeedbackAt));
+      const feedbackRemaining = Math.max(0, 1200 - (performance.now() - lastPointerFeedbackAt));
       if (feedbackRemaining > 0) {
         setTimeout(() => {
           if (overlayToken === mouseOverlayToken) invoke('set_mouse_overlay', { active: false, action: '', accent: '', turnId: generation }).catch(() => {});

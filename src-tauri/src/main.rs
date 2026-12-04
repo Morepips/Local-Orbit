@@ -165,6 +165,10 @@ fn set_mouse_overlay(
     let window = app
         .get_webview_window("mouse-activity-overlay")
         .ok_or("Mouse activity overlay was not initialized at app startup.")?;
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.emit("mouse-overlay:update", update);
+        return Ok(());
+    }
     let monitor_id = *agent
         .active_monitor
         .lock()
@@ -187,9 +191,6 @@ fn set_mouse_overlay(
         }
     }
     let _ = window.emit("mouse-overlay:update", update);
-    if window.is_visible().unwrap_or(false) {
-        return Ok(());
-    }
     window
         .show()
         .map_err(|e| format!("Could not show mouse activity indicator: {e}"))
@@ -1005,6 +1006,7 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
     *latest = None;
     drop(latest);
     require_computer_control(state)?;
+    show_pointer_feedback(app, state, x, y, "target");
     #[cfg(windows)]
     move_visible_cursor(state, x, y)?;
     #[cfg(not(windows))]
@@ -1029,27 +1031,7 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
             )
             .map_err(|e| format!("Mouse click failed: {e}"))?;
     }
-    let overlay_matches_turn = app.state::<MouseOverlayState>().0.lock()
-        .map(|overlay| overlay.active && overlay.turn_id == state.turn_id)
-        .unwrap_or(false);
-    if let Some(window) = app.get_webview_window("mouse-activity-overlay").filter(|_| overlay_matches_turn) {
-        if window.is_visible().unwrap_or(false) {
-            use tauri::{PhysicalPosition, PhysicalSize};
-            let position = PhysicalPosition::new(bounds.x, bounds.y);
-            let size = PhysicalSize::new(bounds.display_width, bounds.display_height);
-            if window.inner_position().ok() != Some(position) {
-                let _ = window.set_position(position);
-            }
-            if window.inner_size().ok() != Some(size) {
-                let _ = window.set_size(size);
-            }
-            let _ = window.emit("mouse-overlay:pointer", json!({
-                "x": f64::from(x_offset) / f64::from(bounds.display_width),
-                "y": f64::from(y_offset) / f64::from(bounds.display_height),
-                "clicked": button.is_some()
-            }));
-        }
-    }
+    show_pointer_feedback(app, state, x, y, if button.is_some() { "click" } else { "move" });
     if button.is_some() {
         Ok(format!(
             "Clicked {} at display pixel ({x}, {y}) from screenshot {capture_id}.",
@@ -1060,6 +1042,39 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
             "Moved mouse to display pixel ({x}, {y}) from screenshot {capture_id}."
         ))
     }
+}
+
+fn show_pointer_feedback(app: &AppHandle, state: &AgentState, x: i32, y: i32, phase: &str) {
+    let active = app.state::<MouseOverlayState>().0.lock()
+        .map(|overlay| overlay.active && overlay.turn_id == state.turn_id)
+        .unwrap_or(false);
+    let Some(window) = app.get_webview_window("mouse-activity-overlay").filter(|_| active) else {
+        return;
+    };
+    let Some((left, top, width, height)) = Monitor::all().ok().and_then(|monitors| {
+        monitors.iter().find_map(|monitor| {
+            let (left, top, width, height) = (monitor.x().ok()?, monitor.y().ok()?, monitor.width().ok()?, monitor.height().ok()?);
+            let (dx, dy) = (i64::from(x) - i64::from(left), i64::from(y) - i64::from(top));
+            (dx >= 0 && dy >= 0 && dx < i64::from(width) && dy < i64::from(height))
+                .then_some((left, top, width, height))
+        })
+    }) else {
+        return;
+    };
+    use tauri::{PhysicalPosition, PhysicalSize};
+    let position = PhysicalPosition::new(left, top);
+    let size = PhysicalSize::new(width, height);
+    if window.inner_position().ok() != Some(position) {
+        let _ = window.set_position(position);
+    }
+    if window.inner_size().ok() != Some(size) {
+        let _ = window.set_size(size);
+    }
+    let _ = window.emit("mouse-overlay:pointer", json!({
+        "x": (f64::from(x) - f64::from(left)) / f64::from(width),
+        "y": (f64::from(y) - f64::from(top)) / f64::from(height),
+        "phase": phase,
+    }));
 }
 
 #[cfg(windows)]
@@ -1093,7 +1108,7 @@ fn move_visible_cursor(state: &AgentState, x: i32, y: i32) -> Result<(), String>
     Ok(())
 }
 
-fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState) -> Result<String, String> {
+fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState, app: &AppHandle) -> Result<String, String> {
     require_computer_control(state)?;
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| format!("Could not control the keyboard: {e}"))?;
@@ -1120,7 +1135,7 @@ fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState) -> Resu
                 .get("match_index")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
-            click_accessible_element(target_name, window_title, control_type, match_index, true, state)?;
+            click_accessible_element(target_name, window_title, control_type, match_index, true, state, app)?;
         }
         require_computer_control(state)?;
         if args
@@ -1418,6 +1433,7 @@ fn click_accessible_element(
     requested_match_index: Option<usize>,
     focus_only: bool,
     state: &AgentState,
+    app: &AppHandle,
 ) -> Result<String, String> {
     with_ui_automation(|automation| unsafe {
         let root = automation
@@ -1528,6 +1544,12 @@ fn click_accessible_element(
             }
         }
         require_computer_control(state)?;
+        let target = element.CurrentBoundingRectangle().ok()
+            .filter(|rect| rect.right > rect.left && rect.bottom > rect.top)
+            .map(|rect| POINT { x: rect.left.midpoint(rect.right), y: rect.top.midpoint(rect.bottom) });
+        if let Some(point) = target.filter(|_| !focus_only) {
+            show_pointer_feedback(app, state, point.x, point.y, "target");
+        }
         if !focus_only {
             if let Some(hwnd) = hwnd.filter(|handle| !handle.0.is_null()) {
                 if GetForegroundWindow() != hwnd {
@@ -1573,6 +1595,9 @@ fn click_accessible_element(
                 pattern.Expand()
                     .map_err(|e| format!("Windows could not expand '{requested_name}': {e}"))?;
             }
+            if let Some(point) = target.filter(|_| !focus_only) {
+                show_pointer_feedback(app, state, point.x, point.y, "click");
+            }
             return Ok(format!("Opened {role} '{requested_name}' in '{window}'. Inspect the revealed controls."));
         } else if focus_only {
             element
@@ -1581,6 +1606,9 @@ fn click_accessible_element(
             return Ok(format!("Focused {role} '{requested_name}' in '{window}'."));
         } else {
             return Err(format!("'{requested_name}' does not expose a safe Windows UI action. Use a fresh screen capture and click the visible control."));
+        }
+        if let Some(point) = target.filter(|_| !focus_only) {
+            show_pointer_feedback(app, state, point.x, point.y, "click");
         }
         Ok(format!(
             "Activated {role} '{requested_name}' in '{window}' via Windows UI Automation."
@@ -1604,6 +1632,7 @@ fn click_accessible_element(
     _requested_match_index: Option<usize>,
     _focus_only: bool,
     _state: &AgentState,
+    _app: &AppHandle,
 ) -> Result<String, String> {
     Err(
         "Windows UI Automation is only available on Windows. Use the screenshot controls instead."
@@ -2269,7 +2298,7 @@ fn execute_agent_tool_inner(
         require_computer_control(state)?;
     }
     match name.as_str() {
-        "click_element" => { let n = args.get("name").and_then(Value::as_str).ok_or("An element name is required.")?; let a = args.get("app").and_then(Value::as_str); click_accessible_element(n, a, None, None, false, state) }
+        "click_element" => { let n = args.get("name").and_then(Value::as_str).ok_or("An element name is required.")?; let a = args.get("app").and_then(Value::as_str); click_accessible_element(n, a, None, None, false, state, app) }
         "focus_app" => {
             let name = args.get("app").and_then(Value::as_str).unwrap_or("").trim();
             if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
@@ -2365,10 +2394,10 @@ if ($exact.Count -eq 1) {{
                 .get("match_index")
                 .and_then(Value::as_u64)
                 .map(|index| index as usize);
-            click_accessible_element(requested_name, window_title, control_type, match_index, false, state)
+            click_accessible_element(requested_name, window_title, control_type, match_index, false, state, app)
         }
         "move_mouse" | "click_mouse" | "scroll_mouse" => perform_mouse_action(&name, &args, state, app),
-        "type_text" | "press_key" => perform_keyboard_action(&name, &args, state),
+        "type_text" | "press_key" => perform_keyboard_action(&name, &args, state, app),
         "hotkey" => perform_hotkey(&args, state),
         "list_files" => {
             let path = args
