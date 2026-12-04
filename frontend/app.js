@@ -1186,7 +1186,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       updateWorkEta();
       if (rounds > 0) await showDesktopStatus('Waiting for '+turnModel+' to review the last step', generation);
       if (generation !== conversationGeneration) return;
-      const atLimit = roundsWithoutProgress >= 3 || rounds >= 40;
+      const roundCap = needsWebLookup ? 12 : 40; const atLimit = roundsWithoutProgress >= 3 || rounds >= roundCap;
       const checkpoint = atLimit
         ? 'The tool budget is exhausted. Reply without tool calls. State what the observed results confirmed, the specific failure, and what remains. Do not assume completion.'
         : rounds >= 32 ? 'The tool budget is nearly exhausted. Use the next tool call for the remaining action or final verification. Reuse evidence already collected.'
@@ -1226,7 +1226,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     }
     if (generation !== conversationGeneration) return;
     if (response.stats) recordTurnStats(response.stats, response.content);
-    const noProgress = (roundsWithoutProgress >= 3 || rounds >= 40) && response.tool_calls?.length;
+    const noProgress = (roundsWithoutProgress >= 3 || rounds >= (needsWebLookup ? 12 : 40)) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
       if (needsWebLookup && !hasSearchResults) {
         if (!hasToolActivity && !webLookupRetried) {
