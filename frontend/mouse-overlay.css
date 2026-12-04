@@ -27,7 +27,18 @@ html, body {
   box-shadow: 0 3px 12px #0004;
 }
 
-.activity-mark { width: 17px; height: 17px; flex: none; }
+.activity-mark {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  border: 2px solid #ffffff38;
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: orbit-progress 850ms linear infinite;
+}
+.activity-mark.paused { animation-play-state: paused; }
+@keyframes orbit-progress { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .activity-mark { animation: none; } }
 #action { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 kbd {
@@ -42,8 +53,8 @@ kbd {
 
 #pointer {
   position: fixed;
-  width: 42px;
-  height: 42px;
+  width: 48px;
+  height: 48px;
   transform: translate(-50%, -50%);
   border: 3px solid var(--accent);
   border-radius: 50%;
@@ -52,7 +63,31 @@ kbd {
   pointer-events: none;
 }
 
+#pointer::after {
+  content: "";
+  position: absolute;
+  inset: 50% auto auto 50%;
+  width: 6px;
+  height: 6px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px #111;
+}
+
 #pointer.clicked {
   border-width: 5px;
   background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+#cursor-trace {
+  position: fixed;
+  width: 26px;
+  height: 26px;
+  transform: translate(-50%, -50%);
+  border: 3px solid var(--accent);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+  box-shadow: 0 0 0 2px #111, 0 0 12px #000;
+  pointer-events: none;
 }
