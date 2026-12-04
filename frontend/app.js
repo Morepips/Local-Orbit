@@ -335,7 +335,7 @@ function excludedTaskTools(requestText) {
   // Check the mixed scope first so mentioning the GUI after file tools does
   // not disable file access that the user explicitly allowed.
   if (fileAndDesktopOnly) return ['run_terminal', 'search_web', 'open_youtube', 'open_spotify'];
-  if (desktopOnly) return ['run_terminal', 'list_files', 'read_file', 'write_file', 'search_web', 'open_youtube', 'open_spotify'];
+  if (desktopOnly) return ['run_terminal', 'list_files', 'find_files', 'read_file', 'write_file', 'edit_file', 'search_web', 'open_youtube', 'open_spotify'];
   if (noShell) {
     return ['run_terminal'];
   }
@@ -393,6 +393,12 @@ function compactPriorAgentTrace() {
     ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' && !item.tool_calls
   );
   messages = [...(system ? [system] : []), ...conversation.slice(-8)];
+}
+
+function requestNeedsToolEvidence(requestText) {
+  const request = String(requestText || '').trim();
+  return /^(?:please\s+)?(?:take|capture|create|make|find|open|change|edit|delete|rename|move|type|list|read)\b/i.test(request)
+    && /\b(?:files?|folders?|window|screenshot|screen|notepad)\b|\.[a-z0-9]{2,4}\b/i.test(request);
 }
 
 function recentAgentContext(turnStart, retryMessage) {
@@ -726,11 +732,13 @@ function renderActivity() {
 function toolTitle(call) {
   const args = JSON.parse(call.function.arguments || '{}');
   const name = call.function.name;
-  const title = ({ search_web: 'Search the web', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', run_terminal: 'Run terminal command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
+  const title = ({ search_web: 'Search the web', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
   let detail = '';
   if (name === 'run_terminal') detail = `Working directory: ${args.working_directory || homeDirectory}\n\n${args.command || ''}`;
   else if (name === 'write_file') detail = `${args.path || ''}\n\n${args.content || ''}`;
-  else if (name === 'capture_screen') detail = args.monitor_id ? `Display ID: ${args.monitor_id}` : 'Selected display or Orbit current monitor';
+  else if (name === 'edit_file') detail = `${args.path || ''}\n\nReplace:\n${args.old_text || ''}\n\nWith:\n${args.new_text || ''}`;
+  else if (name === 'find_files') detail = `Folder: ${args.path || ''}${args.name ? `\nName contains: ${args.name}` : ''}${args.text ? `\nText contains: ${args.text}` : ''}`;
+  else if (name === 'capture_screen') detail = args.window_title ? `Window: ${args.window_title}` : args.monitor_id ? `Display ID: ${args.monitor_id}` : 'Selected display or Orbit current monitor';
   else if (name === 'focus_app') detail = args.app + (args.folder_path ? `\nOpen folder: ${args.folder_path}` : args.launch_if_closed ? '\nOpen from the Start menu if closed.' : '');
   else if (name === 'search_web') detail = args.query || '';
   else if (name === 'open_youtube') detail = `Song/search: ${args.song_title || ''}`;
@@ -743,6 +751,7 @@ function toolTitle(call) {
   else detail = args.path || '.';
   const warning = name === 'run_terminal'
     ? 'Runs as your Windows account. The command can access other files and the network. Inspect the exact command.'
+    : name === 'edit_file' ? 'This changes the file shown above. Review both pieces of text before allowing.'
     : name === 'write_file'
       ? 'This changes the path shown above. Review the complete contents before allowing.'
       : name === 'search_web' ? 'Sends this query to the configured local search service, or to DuckDuckGo if none is configured. Orbit omits raw search queries and results from saved chat history.'
@@ -803,7 +812,7 @@ function createToolCard(call, needsApproval, container = null) {
   if (needsApproval) {
     const actions = document.createElement('div'); actions.className = 'approval-actions';
     const deny = document.createElement('button'); deny.className = 'subtle'; deny.textContent = 'Deny'; deny.dataset.action = 'deny-tool';
-    const allow = document.createElement('button'); allow.className = 'actionbtn compact'; allow.textContent = call.function.name === 'run_terminal' ? 'Run once' : call.function.name === 'write_file' ? 'Write once' : 'Allow once'; allow.dataset.action = 'approve-tool';
+    const allow = document.createElement('button'); allow.className = 'actionbtn compact'; allow.textContent = call.function.name === 'run_terminal' ? 'Run once' : call.function.name === 'write_file' ? 'Write once' : call.function.name === 'edit_file' ? 'Edit once' : 'Allow once'; allow.dataset.action = 'approve-tool';
     actions.append(deny, allow); body.append(actions);
   }
   card.append(title, body);
@@ -1031,7 +1040,12 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     `Relative paths start in ${homeDirectory}. Follow the current request over saved skills or memory.${learningPrompt(currentRequest)}${profilePrompt()}`,
   ];
   if (isProcessRequest) rules.push('The user asks about processes or apps running on this computer. Use a read-only command appropriate to the current operating system and report only useful results.');
-  if (needsDesktop && !isProcessRequest) rules.push('For a GUI task, use the built-in desktop tools first. When asked to open an app, call focus_app with its exact Start menu name and launch_if_closed. For an already-open app, start with inspect_desktop using the target window title. Use the exact accessible names and window title from that inspection. For a short sequence of visible, unambiguous buttons in the same window, send ordered click_ui_element calls together with control_type Button and omit match_index for unique controls. Follow the clicks with one inspect_desktop to verify the result. Use one action at a time if a step opens a dialog or changes the target. Keep commentary short and start with a tool call. Named accessibility actions can work even when Windows denies focusing an already-open window. After a focus denial, try the target window\'s named controls without repeating focus. If mouse or keyboard input requires the target in front and it is not, ask the user to bring it forward. When accessibility does not expose the target, use capture_screen. Set text_only for reading labels or moving to explicit preview coordinates. Request the image for icons, layout, or ambiguous targets. To read small text or tiny icons, call capture_screen with region [x, y, width, height] taken from the latest preview coordinates. You get that area at full detail with a new capture_id, and clicks then use the zoomed image coordinates. Call click_mouse directly with coordinates from that capture when a click is needed; click_mouse already moves the pointer. Use the post-click image when supplied and stop when the requested result is confirmed. Use built-in screen capture for images, never shell scripts, temporary screenshot files, or read_file. Terminal and GUI work together, so pick the fastest route for each step. Use run_terminal first for anything a command can do reliably: launch an app or URL with Start-Process, open a file or folder, read or write files, put long text on the clipboard with Set-Clipboard and then press ctrl+v instead of typing it, check whether a process or window exists, or change a setting through a command. Use the GUI tools for anything that needs a visible app. Mix both in one task: do the setup by command, the visual part by GUI, and verify by command when you can (for example confirm a file exists or a process is running) instead of taking another screenshot. Prefer text over images: inspect_desktop and OCR first, zoom with a capture_screen region for small details, and request a full image last, because images are slow and use a lot of context on local models. Send independent steps together in one turn to save round trips. Even in Full access, ask the user in chat before deleting, overwriting, sending, buying, or installing anything, and never run destructive commands without that confirmation.');
+  if (needsDesktop && !isProcessRequest) rules.push('For a GUI task, use the built-in desktop tools first. When asked to open an app, call focus_app with its exact Start menu name and launch_if_closed. For an already-open app, start with inspect_desktop using the target window title. Use the exact accessible names and window title from that inspection. For a short sequence of visible, unambiguous buttons in the same window, send ordered click_ui_element calls together with control_type Button and omit match_index for unique controls. Follow the clicks with one inspect_desktop to verify the result. Use one action at a time if a step opens a dialog or changes the target. Keep commentary short and start with a tool call. Named accessibility actions can work even when Windows denies focusing an already-open window. After a focus denial, try the target window\'s named controls without repeating focus. If mouse or keyboard input requires the target in front and it is not, ask the user to bring it forward. When accessibility does not expose the target, use capture_screen. Set text_only for reading labels or moving to explicit preview coordinates. Request the image for icons, layout, or ambiguous targets. To read small text or tiny icons, call capture_screen with region [x, y, width, height] taken from the latest preview coordinates. You get that area at full detail with a new capture_id, and clicks then use the zoomed image coordinates. Call click_mouse directly with coordinates from that capture when a click is needed; click_mouse already moves the pointer. Use the post-click image when supplied and stop when the requested result is confirmed. Use built-in screen capture for images, never shell scripts, temporary screenshot files, or read_file.');
+  if (needsDesktop && !isProcessRequest) {
+    rules.push('Work in small steps: act, check the result, then continue. If a step fails, try a different approach. When the task is about one app, call capture_screen with window_title so only that window is read. Prefer text over images: inspect_desktop and OCR first, zoom with a capture_screen region for small details, and request a full image last, because images are slow and use a lot of context on local models. Send independent steps together in one turn to save round trips. Say a task is done only after a tool result shows it; otherwise say what you could not confirm. Even in Full access, ask the user in chat before deleting, overwriting, sending, buying, or installing anything, and never run destructive commands without that confirmation.');
+    if (!excludedTools.includes('run_terminal')) rules.push('Terminal and GUI work together, so pick the fastest route for each step. Use run_terminal for anything a command can do reliably: launch an app or URL with Start-Process, open a file or folder, put long text on the clipboard with Set-Clipboard and then press ctrl+v instead of typing it, check whether a process or window exists, or change a setting. Use the GUI tools for anything that needs a visible app, and verify by command when you can.');
+  }
+  if (!needsWebLookup && !excludedTools.includes('edit_file')) rules.push('For files, use find_files to locate them and edit_file to change part of an existing file. Use write_file for new files or full rewrites.');
   if (needsWebLookup) rules.push(
     'Use search_web for current public information. Keep private information out of search queries. Today is ' + new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) + ' on the user’s device.',
     statisticsGuidance,
@@ -1047,6 +1061,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     rules.push(`Send at most ${desktopButtonBatchLimit} named button clicks per response. For repeated input, check the actual result after each batch before resuming. Never count an action marked "Not run" as completed. Before reporting success, inspect the app and verify the requested final state. To verify an edit, read the actual text. A tab name, character count, or successful keystroke cannot verify the document contents. If the accessibility result omits the text, read it from a fresh screenshot or report that verification is incomplete.`);
     rules.push('Use the keyboard focus reported by inspect_desktop before sending untargeted input. If a shortcut should focus a field, confirm it did before typing. To show a known local folder in File Explorer, call focus_app with app="File Explorer" and folder_path, then verify the resulting folder and its contents. If the user specifically asks to type the path, Ctrl+L focuses the editable address field; confirm focus before typing and avoid the breadcrumb drop-down.');
   }
+  rules.push('Earlier replies in this chat are shown without the tool calls behind them. For each new request to act on files, apps or the screen, call the tools again. Never answer about the current screen or files from an earlier reply.');
   const agentInstructions = rules.join('\n\n');
   if (messages[0]?.role !== 'system') messages.unshift({ role: 'system', content: agentInstructions });
   else messages[0].content = agentInstructions;
@@ -1055,6 +1070,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   let hasSearchResults = false;
   let groundingRetried = false;
   let modelFormatRetried = false;
+  let requireTool = false;
   let retryMessage = '';
   let roundsWithoutProgress = 0;
   let rounds = 0;
@@ -1073,8 +1089,9 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         ? 'The tool budget is exhausted. Reply without tool calls. State what the observed results confirmed, the specific failure, and what remains. Do not assume completion.'
         : rounds >= 12 ? 'The tool budget is nearly exhausted. Use the next tool call for the remaining action or final verification. Reuse evidence already collected.'
           : '';
-      response = await invoke('agent_chat', { endpoint, model: selectedModel, messages: recentAgentContext(turnStart, [retryMessage, checkpoint].filter(Boolean).join('\n\n')), generation: currentGenerationPayload(), turnId: generation, excludedTools });
+      response = await invoke('agent_chat', { endpoint, model: selectedModel, messages: recentAgentContext(turnStart, [retryMessage, checkpoint].filter(Boolean).join('\n\n')), generation: currentGenerationPayload(), turnId: generation, excludedTools, requireTool });
       retryMessage = '';
+      requireTool = false;
     } catch (error) {
       if (generation !== conversationGeneration) return;
       const detail = String(error);
@@ -1111,9 +1128,13 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         retryMessage = 'Your reply contained only internal formatting. Check the last tool result and either continue with a valid tool call or report the observed outcome in plain text.';
         continue;
       }
-      const unsupportedClaim = !hasToolActivity && /\b(opened|played|playing|deleted|created|started|clicked|wrote|removed|launched|done)\b/i.test(response.content || '');
+      const unsupportedClaim = !hasToolActivity && (requestNeedsToolEvidence(currentRequest)
+        || /\b(opened|played|playing|deleted|created|started|clicked|wrote|removed|launched|done)\b/i.test(response.content || ''));
       if (unsupportedClaim && !groundingRetried) {
         groundingRetried = true;
+        // Force a call only for a clear action request, never for chat that
+        // merely mentions a word such as "done".
+        requireTool = requestNeedsToolEvidence(currentRequest);
         retryMessage = 'No tool ran. Use the appropriate tool now, or explain that the action could not be confirmed.';
         continue;
       }
@@ -1187,7 +1208,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         previousToolSucceeded = false;
         continue;
       }
-      const activityLabel = ({ search_web: 'Searching the web', open_youtube: 'Opening YouTube', run_terminal: 'Running terminal', inspect_desktop: 'Checking desktop', click_ui_element: 'Using desktop control', capture_screen: 'Capturing screen', move_mouse: 'Moving mouse', click_mouse: 'Clicking', scroll_mouse: 'Scrolling', type_text: 'Typing', press_key: 'Pressing a key', hotkey: 'Using keyboard shortcut', read_file: 'Reading file', write_file: 'Writing file', list_files: 'Checking files' })[call.function.name] || 'Working on task';
+      const activityLabel = ({ search_web: 'Searching the web', open_youtube: 'Opening YouTube', run_terminal: 'Running terminal', inspect_desktop: 'Checking desktop', click_ui_element: 'Using desktop control', capture_screen: 'Capturing screen', move_mouse: 'Moving mouse', click_mouse: 'Clicking', scroll_mouse: 'Scrolling', type_text: 'Typing', press_key: 'Pressing a key', hotkey: 'Using keyboard shortcut', read_file: 'Reading file', write_file: 'Writing file', edit_file: 'Editing file', find_files: 'Finding files', list_files: 'Checking files' })[call.function.name] || 'Working on task';
       workEtaActivity = activityLabel;
       updateWorkEta();
       const decision = accessMode === 'full'
