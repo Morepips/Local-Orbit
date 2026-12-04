@@ -755,6 +755,9 @@ function toolTitle(call) {
   const title = ({ search_web: 'Search the web', read_public_page: 'Read public page', wait_for_window: 'Wait for window', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', run_shell: 'Run PowerShell command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
   let detail = '';
   if (name === 'run_terminal') detail = `Working directory: ${args.working_directory || homeDirectory}\n\n${args.command || ''}`;
+  else if (name === 'read_file' && (args.start_line !== undefined || args.line_count !== undefined)) {
+    detail = `${args.path || ''}\nStart line: ${args.start_line ?? 1}${args.line_count === undefined ? '' : `\nLine count: ${args.line_count}`}`;
+  }
   else if (name === 'write_file') detail = `${args.path || ''}\n\n${args.content || ''}`;
   else if (name === 'edit_file') detail = `${args.path || ''}\n\nReplace:\n${args.old_text || ''}\n\nWith:\n${args.new_text || ''}`;
   else if (name === 'find_files') detail = `Folder: ${args.path || ''}${args.name ? `\nName contains: ${args.name}` : ''}${args.text ? `\nText contains: ${args.text}` : ''}`;

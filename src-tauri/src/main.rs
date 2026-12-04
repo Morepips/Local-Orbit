@@ -2255,7 +2255,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Orbit looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_files","description":"List the files and folders immediately inside a path. Relative paths start from the user's home directory; absolute paths can point anywhere the user account can access.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file (maximum 512 KB). Relative paths start from the user's home directory. Ask for only files needed for the task.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file (maximum 512 KB, output capped at 12 KB). Use start_line and line_count to read a small excerpt around a find_files match or continue a truncated read. Relative paths start from the user's home directory.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1,"description":"First line to read, counting from 1."},"line_count":{"type":"integer","minimum":1,"description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"edit_file","description":"Change one part of an existing text file without rewriting the rest. old_text must match exactly once. Relative paths start from the user's home directory. The user reviews each edit unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"wait_for_window","description":"Wait until a window whose title contains the given text appears, up to a timeout in seconds (default 10, max 30). Use it after opening an app and before typing or clicking. Returns whether it appeared.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"timeout_secs":{"type":"integer","minimum":1,"maximum":30}},"required":["name"],"additionalProperties":false}}}),
@@ -2839,6 +2839,17 @@ if ($exact.Count -eq 1) {{
             }
             let mut content = fs::read_to_string(file)
                 .map_err(|e| format!("Could not read this UTF-8 text file: {e}"))?;
+            let positive_line_arg = |key: &str, default| match args.get(key) {
+                None => Ok(default),
+                Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("{key} must be a positive integer.")),
+            };
+            let start_line = positive_line_arg("start_line", 1)?;
+            let line_count = positive_line_arg("line_count", usize::MAX)?;
+            if start_line != 1 || line_count != usize::MAX {
+                content = content.split_inclusive('\n').skip(start_line - 1).take(line_count).collect();
+            }
             if content.len() > MAX_TOOL_OUTPUT {
                 let mut cut = MAX_TOOL_OUTPUT;
                 while !content.is_char_boundary(cut) {
