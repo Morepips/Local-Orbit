@@ -50,6 +50,8 @@ To build an installer, run `cargo tauri build`. The `run-local-orbit.cmd` script
 
 ## Privacy and security
 
+- For reading public HTTPS pages, Orbit can extract page text and link labels in a separate HTTP client. It uses an exact link supplied in the request or returned by public search, checks and pins the public address, and fetches only HTML. The reader does not send your browser cookies, execute page scripts, follow redirects, or use your signed-in tabs. Interactive browsing still uses the desktop tools and your selected access mode.
+
 - Orbit sends model requests to the configured loopback endpoint. Background web research sends the search query to DuckDuckGo without opening a browser. Orbit omits raw search tool queries and results from saved history. User messages and final answers follow the chat history setting.
 - Raw screen captures and screenshot OCR go only to your local endpoint, stay in memory, and are stripped from saved history. Assistant replies may include text read from the screen.
 - Chat history stays on your device and can be deleted per chat or wiped in settings.
