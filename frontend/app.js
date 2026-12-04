@@ -1136,6 +1136,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   else messages[0].content = agentInstructions;
   const turnStart = messages.length - 1;
   let hasToolActivity = false;
+  let hasSuccessfulTool = false;
   let hasSearchResults = false;
   let groundingRetried = false;
   let webLookupRetried = false;
@@ -1145,6 +1146,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   let roundsWithoutProgress = 0;
   let rounds = 0;
   const failedCalls = new Set();
+  const lastObservations = new Map();
   const failedShellCommands = new Set();
   const screenModel = JSON.stringify([endpoint, selectedModel]);
   const textOnlyScreenRule = 'The current endpoint rejected desktop images. Use inspect_desktop and screenshot OCR to read visible text. Click from OCR only if it clearly identifies the intended control. If neither can expose the target, explain what is blocked.';
@@ -1204,14 +1206,14 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         return showLookupUnavailable(placeholder);
       }
       const protocolOnly = !response.content?.trim() || /^\s*<\|[a-z_]+(?:\|>|>)/i.test(response.content || '');
-      if (protocolOnly && !modelFormatRetried) {
+      if (!noProgress && protocolOnly && !modelFormatRetried) {
         modelFormatRetried = true;
         retryMessage = 'Your reply contained only internal formatting. Continue any unfinished work with the next valid tool call. When the task is finished, report the observed result in plain text.';
         continue;
       }
-      const unsupportedClaim = !hasToolActivity && (requestNeedsToolEvidence(currentRequest)
-        || /\b(opened|played|playing|deleted|created|started|clicked|wrote|removed|launched|done)\b/i.test(response.content || ''));
-      if (unsupportedClaim && !groundingRetried) {
+      const unsupportedClaim = !hasSuccessfulTool && ((!hasToolActivity && requestNeedsToolEvidence(currentRequest))
+        || /(?:^|\n)\s*(?:\*\*)?Done\b|\bI (?:successfully )?(?:opened|played|deleted|created|started|clicked|wrote|edited|fixed|removed|launched)\b/i.test(response.content || ''));
+      if (unsupportedClaim && !hasToolActivity && !groundingRetried) {
         groundingRetried = true;
         // Force a call only for a clear action request, never for chat that
         // merely mentions a word such as "done".
@@ -1222,7 +1224,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       const content = noProgress
         ? stallMessage(failedCalls, roundsWithoutProgress)
         : unsupportedClaim
-          ? 'I could not confirm the action because no tool ran.'
+          ? 'I could not confirm the action because no tool succeeded.'
           : protocolOnly
             ? 'The model returned internal formatting instead of an answer. Check the tool results to see what completed.'
             : response.content || 'The model returned no final message.';
@@ -1273,7 +1275,9 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         previousToolSucceeded = false;
         continue;
       }
-      const args = JSON.parse(call.function.arguments || '{}');
+      let args;
+      try { args = JSON.parse(call.function.arguments); }
+      catch { /* Treat malformed arguments like other invalid tool inputs. */ }
       if (!args || Array.isArray(args) || typeof args !== 'object') {
         messages.push({ role: 'tool', tool_call_id: call.id, content: 'Tool arguments must be a JSON object.' });
         previousDesktopActionSucceeded = false;
@@ -1312,14 +1316,22 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       if (generation !== conversationGeneration) return;
       if (desktopAction) previousDesktopActionSucceeded = Boolean(decision.approved) && !String(decision.result).startsWith('Tool error:');
       previousToolSucceeded = Boolean(decision.approved) && !String(decision.result).startsWith('Tool error:');
-      madeProgress ||= previousToolSucceeded;
+      hasSuccessfulTool ||= previousToolSucceeded;
+      if (previousToolSucceeded) {
+        const observation = String(decision.result);
+        const readOnly = ['read_file', 'list_files', 'find_files', 'search_web', 'read_public_page', 'inspect_desktop', 'list_elements', 'wait_for_window'].includes(call.function.name);
+        madeProgress ||= !readOnly || lastObservations.get(fingerprint) !== observation;
+        if (readOnly) lastObservations.set(fingerprint, observation);
+      }
       if (call.function.name === 'search_web' && previousToolSucceeded) {
-        hasSearchResults = true;
         try {
           const { results } = JSON.parse(decision.result);
           for (const result of results) {
             const link = canonicalPublicLink(result.link);
-            if (link) publicLinks.add(link);
+            if (link) {
+              hasSearchResults = true;
+              publicLinks.add(link);
+            }
           }
         } catch { /* Only structured search links can authorize a fetch. */ }
       }
@@ -1365,7 +1377,8 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       if (isShellTool(call.function.name)) {
         try { return `Shell: ${JSON.parse(call.function.arguments || '{}').command || ''}`; } catch { return 'Shell command'; }
       }
-      return toolTitle(call).title;
+      try { return toolTitle(call).title; }
+      catch { return call.function.name; }
     }).join(' · ');
     {
       const lastMsg = messages[messages.length - 1];

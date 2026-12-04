@@ -2395,8 +2395,6 @@ async fn agent_chat_inner(
         if !provided {
             return Err("The model requested a tool Orbit does not provide.".into());
         }
-        serde_json::from_str::<Value>(&call.function.arguments)
-            .map_err(|_| "The model returned invalid tool arguments.".to_string())?;
     }
     let stats = json!({"usage": result.usage, "timings": result.timings, "elapsed_ms": chat_started.elapsed().as_millis() as u64}); Ok(AgentReply { stats,
         message,
