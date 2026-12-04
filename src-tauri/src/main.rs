@@ -2036,25 +2036,10 @@ async fn agent_chat_inner(
         _ => Vec::new(),
     };
     for call in &calls {
-        if ![
-            "open_youtube", "open_spotify", "focus_app", "list_elements", "click_element",
-            "list_files",
-            "read_file",
-            "write_file",
-            "run_terminal",
-            "capture_screen",
-            "inspect_desktop",
-            "click_ui_element",
-            "move_mouse",
-            "click_mouse",
-            "scroll_mouse",
-            "type_text",
-            "press_key",
-            "hotkey",
-        ]
-        .contains(&call.function.name.as_str())
-        {
-            return Err("The model requested a tool Orbit does not provide.".into());
+        if !tools.iter().any(|tool| {
+            tool.pointer("/function/name").and_then(Value::as_str) == Some(call.function.name.as_str())
+        }) {
+            return Err("The model requested a tool Orbit did not offer for this turn.".into());
         }
         serde_json::from_str::<Value>(&call.function.arguments)
             .map_err(|_| "The model returned invalid tool arguments.".to_string())?;
