@@ -79,6 +79,7 @@
           <div class="suggestions" aria-label="Try a prompt">
             <button class="suggestion" data-prompt="Help me plan this task, then work through it step by step and verify the result.">Plan and finish a task <span>↗</span></button>
             <button class="suggestion" data-prompt="Help me understand this error and suggest the smallest safe fix.">Understand an error <span>↗</span></button>
+            <button class="suggestion" data-prompt="Run a read-only security check of this PC with PowerShell: Defender status and last scan, firewall profiles, listening TCP ports with their process names, members of the local Administrators group, and recent updates. Change nothing. Summarize risks and suggested fixes.">Security check this PC <span>↗</span></button>
             <button class="suggestion" data-prompt="Look at the current desktop and help me complete what I’m doing.">Work with my desktop <span>↗</span></button>
           </div>
           <div class="welcome-privacy" id="welcomePrivacy"><span class="privacy-dot"></span>History is on · chats saved locally</div>
@@ -100,7 +101,7 @@
         <div class="composer"><div class="composearea">
           <textarea id="prompt" rows="1" placeholder="Work with Orbit…" aria-label="Work with Orbit"></textarea>
         </div><div class="tools">
-          <div class="access-control"><button class="access-mode" id="accessModeButton" aria-haspopup="menu" aria-expanded="false" data-action="toggle-access-menu"><span class="plus">＋</span><span id="accessModeLabel">Ask before actions</span><span class="chevron">⌄</span></button>
+          <div class="access-control"><button class="access-mode" id="accessModeButton" aria-haspopup="menu" aria-expanded="false" data-action="toggle-access-menu"><span id="accessModeLabel">Ask before actions</span><span class="chevron">⌄</span></button>
             <div class="access-menu hide" id="accessMenu" role="menu"><button data-action="access:ask" role="menuitem"><b>Ask before actions</b><span>Review each tool request.</span></button><button data-action="access:full" role="menuitem"><b>Full access</b><span>Run requested tools automatically; remember this choice until you switch back.</span></button><button class="desktop-toggle" id="desktopControlToggle" data-action="toggle-desktop-control" role="menuitem" aria-pressed="true"><b>Desktop control on</b><span>Allow screen and mouse actions for this session.</span></button></div>
           </div>
           <button class="incognito-toggle" id="incognitoToggle" data-action="toggle-incognito" role="switch" aria-checked="false" title="Incognito chats are not saved and are cleared when Orbit closes">◉ Incognito</button>
@@ -232,5 +233,6 @@
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./app.js"></script>
+  <script src="attachments.js"></script>
 </body>
 </html>

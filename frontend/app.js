@@ -96,6 +96,7 @@ function getWorkEtaSeconds(category, requestText) {
   const complex = /\b(build|compile|install|research|analy[sz]e|compare|organize|multiple|project|website|application|debug)\b/i.test(requestText);
   return Math.max(60, Math.min(300, (complex ? 150 : 75) + words * 1.1));
 }
+function orbitTitleOf(text) { const s = typeof text === 'string' ? text : ''; const head = s.split('\n[Attached:')[0].trim(); if (head && head !== 'Describe what is attached.') return head; const m = /\[Attached: (?:file|video|image) (.+?)(?: \(\d+s,|, (?:file|video|image) |\])/.exec(s); return m ? m[1].trim() : head; }
 function updateWorkEta() {
   if (!workEtaStartedAt || !busy) return;
   const elapsed = (performance.now() - workEtaStartedAt) / 1000;
@@ -353,6 +354,10 @@ function excludedTaskTools(requestText) {
   const desktopOnly = new RegExp(`\\b(?:${only}${desktop}\\b(?!(?: tools| controls| gui)? (?:and|or) )|${desktop} only\\b)`, 'i').test(request);
   const noShell = /\b(?:no|without(?: using)?) (?:the )?(?:shell|terminal|powershell|command line)\b|\b(?:do not|don't) (?:run|use) (?:the )?(?:shell|terminal|powershell|commands)\b/i.test(request);
 
+  // An explicit "no tools" request removes every tool, so nothing can run.
+  if (/(?:^|[.!?;:] ?)no tools?(?: please)? ?(?:[.,!;:]|$)/i.test(request.trim())) return ['*'];
+  if (/\b(?:do not|don['’]?t|without)\s+(?:run|use|call|running|using|calling)\s+(?:any\s+)?tools?\b(?!\s+(?:other than|except|besides|but|like))/i.test(request)) return ['*'];
+
   // Check the mixed scope first so mentioning the GUI after file tools does
   // not disable file access that the user explicitly allowed.
   if (fileAndDesktopOnly) return ['run_shell', 'run_terminal', 'search_web', 'open_youtube', 'open_spotify'];
@@ -385,14 +390,23 @@ function pauseForUncertainDesktopAction(placeholder, error) {
   $('activityStatus').classList.remove('working'); $('activityStatus').textContent = 'Paused · check desktop';
   addActivity(note); messages.push({ role: 'assistant', content: note }); saveCurrentChat();
 }
-async function runDirectChat(placeholder, generation) {
+async function runDirectChat(placeholder, generation, media = []) { workEtaActivity = media.length ? (media[0].kind === "video" ? "Watching video" : media[0].kind === "image" ? "Looking at image" : "Reading attachment") + " \u00b7 " + String(media[0].name || "").slice(0, 40) : "Thinking"; updateWorkEta(); workEtaActivity = media.length ? (media[0].kind === "video" ? "Watching video" : media[0].kind === "image" ? "Looking at image" : "Reading attachment") + " \u00b7 " + String(media[0].name || "").slice(0, 40) : "Thinking"; updateWorkEta();
   const plainMessages = messages.filter((item) => ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' && !item.tool_calls).slice(-8);
   const system = 'You are Orbit, a helpful local assistant. Answer the user’s question directly and clearly. Ask only for information you need. Do not claim to have taken an action.';
   const requestMessages = [
     { role: 'system', content: system + ' ' + statisticsGuidance + ' Answer general questions from your own knowledge. For an undated ranking, give a reasonable illustrative ranking and state the assumptions instead of asking to use tools.' },
     ...plainMessages.map(({ role, content }) => ({ role, content })),
   ];
-  const reply = await invoke('send_chat', { endpoint, model: selectedModel, messages: requestMessages, generation: currentGenerationPayload(), turnId: generation });
+  let reply;
+  if (media.length) {
+    // send_chat takes text only. agent_chat accepts image parts; '*' turns every tool off.
+    const last = requestMessages[requestMessages.length - 1];
+    const text = last.content + window.orbitAttachments.text(media) + "\n\n(Name a game, app or person only if its name is visible as text in the images. Otherwise say it looks like something and that you are guessing. You cannot hear audio, so if asked about sound, say you cannot hear it.)";
+    const images = window.orbitAttachments.parts(media);
+    requestMessages[requestMessages.length - 1] = { role: 'user', content: images.length ? [{ type: 'text', text }, ...images] : text };
+    try { reply = await invoke('agent_chat', { endpoint, model: selectedModel, messages: requestMessages, generation: currentGenerationPayload(), turnId: generation, excludedTools: ['*'] }); }
+    catch (error) { throw new Error((images.length ? 'The model may not accept images. Pick a vision model and attach again. ' : 'The attachment could not be sent. ') + String(error).replace(/^Agent mode needs[^(]*/, '')); }
+  } else reply = await invoke('send_chat', { endpoint, model: selectedModel, messages: requestMessages, generation: currentGenerationPayload(), turnId: generation });
   if (generation !== conversationGeneration) return;
   recordTurnStats(reply.stats, reply.content);
   const content = reply.content || 'The model returned no final message.';
@@ -522,7 +536,7 @@ function persistHistory() {
 function saveCurrentChat() {
   if (incognitoChat || !saveHistory || !currentChatId || !messages.some((item) => item.role === 'user')) return;
   const firstUserMessage = messages.find((item) => item.role === 'user')?.content;
-  const title = (typeof firstUserMessage === 'string' ? firstUserMessage : 'New conversation').replace(/\s+/g, ' ').trim().slice(0, 52) || 'New conversation';
+  const title = (typeof firstUserMessage === 'string' ? orbitTitleOf(firstUserMessage) : 'New conversation').replace(/\s+/g, ' ').trim().slice(0, 52) || 'New conversation';
   const publicWebCallIds = new Set(messages.flatMap((item) =>
     (item.tool_calls || []).filter((call) => ['search_web', 'read_public_page'].includes(call.function?.name)).map((call) => call.id)));
   const safeMessages = JSON.parse(JSON.stringify(messages)).map((item) => {
@@ -639,7 +653,7 @@ function applyPrefs() {
 }
 function toast(message) {
   const node = $('toast'); node.textContent = message; node.classList.add('show');
-  clearTimeout(window.toastTimer); window.toastTimer = setTimeout(() => node.classList.remove('show'), 2600);
+  clearTimeout(window.toastTimer); window.toastTimer = setTimeout(() => node.classList.remove('show'), 4000);
 }
 function scheduleWorkspaceBottomScroll(force = false) {
   const workspace = $('workspace');
@@ -755,7 +769,7 @@ function toggleAppMenu(id, trigger) {
   if (open) { menu.classList.remove('hide'); trigger.setAttribute('aria-expanded', 'true'); }
 }
 function copyLastResponse() {
-  const buttons = document.querySelectorAll('#messages .msg.assistant .who>.copy-button');
+  const buttons = document.querySelectorAll('#messages .msg.assistant .msg-actions>.copy-button:not(.speak-button):not(.retry-button)');
   const button = buttons[buttons.length - 1];
   if (button) button.click(); else toast('There is no response to copy yet');
 }
@@ -780,7 +794,7 @@ function toolTitle(call) {
   const name = call.function.name;
   const title = ({ search_web: 'Search the web', read_public_page: 'Read public page', get_weather: 'Get weather', wait_for_window: 'Wait for window', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', run_shell: 'Run PowerShell command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
   let detail = '';
-  if (name === 'run_terminal') detail = `Working directory: ${args.working_directory || homeDirectory}\n\n${args.command || ''}`;
+  if (name === 'run_terminal') detail = `Working directory: ${String(args.working_directory || homeDirectory).replace(/^\\\\\?\\/, '')}\n\n${args.command || ''}`;
   else if (name === 'read_file' && (args.start_line !== undefined || args.line_count !== undefined)) {
     detail = `${args.path || ''}\nStart line: ${args.start_line ?? 1}${args.line_count === undefined ? '' : `\nLine count: ${args.line_count}`}`;
   }
@@ -821,7 +835,7 @@ function createToolGroup(calls) {
   const group = document.createElement('details'); group.className = 'tool-group';
   const summary = document.createElement('summary'); summary.className = 'tool-group-summary';
   const commandsOnly = calls.every((call) => isShellTool(call.function.name));
-  summary.textContent = commandsOnly ? 'Running commands…' : 'Using tools…';
+  summary.textContent = 'Working \u00b7 ' + calls.length + ' step' + (calls.length === 1 ? '' : 's');
   const items = document.createElement('div'); items.className = 'tool-group-items';
   group.append(summary, items); $('messages').append(group); scheduleWorkspaceBottomScroll(true);
   return { group, summary, items, calls, commandsOnly };
@@ -830,7 +844,7 @@ function appendToolGroupCalls(toolGroup, calls) {
   toolGroup.group.classList.remove('hide');
   toolGroup.calls.push(...calls);
   toolGroup.commandsOnly = toolGroup.calls.every((call) => isShellTool(call.function.name));
-  toolGroup.summary.textContent = toolGroup.commandsOnly ? 'Running commands…' : 'Using tools…';
+  toolGroup.summary.textContent = 'Working \u00b7 ' + toolGroup.calls.length + ' step' + (toolGroup.calls.length === 1 ? '' : 's');
 }
 function createToolCard(call, needsApproval, container = null) {
   const display = toolTitle(call);
@@ -841,14 +855,14 @@ function createToolCard(call, needsApproval, container = null) {
   title.className = 'tool-activity-summary';
   const label = document.createElement('span'); label.textContent = display.title;
   const state = document.createElement('span'); state.className = 'tool-activity-status'; state.textContent = needsApproval ? 'Approval needed' : 'Running…';
-  title.append(label, state);
+  const sub = document.createElement('span'); sub.textContent = String(display.detail || '').split('\n')[0].slice(0, 90); sub.style.cssText = 'flex:1;min-width:0;margin:0 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.6;font-weight:400'; title.append(label, sub, state);
   const detail = document.createElement('pre'); detail.textContent = display.detail;
   if (isShellTool(call.function.name)) {
     const shell = document.createElement('div'); shell.className = 'tool-activity-shell'; shell.textContent = call.function.name === 'run_shell' ? 'Persistent PowerShell' : 'Shell';
     const args = JSON.parse(call.function.arguments || '{}');
     const command = document.createElement('pre'); command.className = 'tool-command'; command.textContent = args.command || '';
     addCopyButton(command, args.command || '', 'Copy terminal command');
-    const directory = document.createElement('div'); directory.className = 'tool-activity-directory'; directory.textContent = call.function.name === 'run_shell' ? `Timeout: ${args.timeout_secs ?? 30}s${args.reset ? ' · Reset session before running' : ''}` : `Working directory: ${args.working_directory || homeDirectory}`;
+    const directory = document.createElement('div'); directory.className = 'tool-activity-directory'; directory.textContent = call.function.name === 'run_shell' ? `Timeout: ${args.timeout_secs ?? 30}s${args.reset ? ' · Reset session before running' : ''}` : `Working directory: ${String(args.working_directory || homeDirectory).replace(/^\\\\\?\\/, '')}`;
     const body = document.createElement('div'); body.className = 'tool-activity-body'; body.append(shell, command, directory);
     const warning = document.createElement('p'); warning.textContent = needsApproval ? display.warning : ''; if (!needsApproval) warning.style.display = 'none'; body.append(warning);
     if (needsApproval) {
@@ -1116,12 +1130,13 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   const isProcessRequest = isProcessListRequest(currentRequest);
   const isMusicRequest = /\b(play|listen|song|music|track)\b/i.test(currentRequest);
   const excludedTools = excludedTaskTools(currentRequest);
-  if (forbidsWebLookup(currentRequest)) excludedTools.push('search_web', 'read_public_page', 'get_weather');
+  const noTools = excludedTools.includes('*');
+  if (forbidsWebLookup(currentRequest) || noTools) excludedTools.push('search_web', 'read_public_page', 'get_weather');
   const isWeatherRequest = !excludedTools.includes('get_weather') && isCurrentWeatherRequest(currentRequest);
   const needsWebLookup = !excludedTools.includes('search_web') && requestNeedsWebLookup(currentRequest, previousRequest) && !isWeatherRequest;
-  const needsDesktop = !needsWebLookup && requestNeedsDesktopTools(currentRequest);
+  const needsDesktop = !noTools && !needsWebLookup && requestNeedsDesktopTools(currentRequest);
   if (needsDesktop && !isProcessRequest && !isMusicRequest && desktopEnabled) {
-    await showDesktopStatus('Waiting for '+selectedModel+' to plan the first step', generation, true);
+    window.orbitStepNo = 0; await showDesktopStatus('Waiting for '+selectedModel+' to plan the first step', generation, true);
     if (generation !== conversationGeneration) return;
   }
   const rules = [
@@ -1185,7 +1200,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     try {
       workEtaActivity = 'Waiting for '+turnModel;
       updateWorkEta();
-      if (rounds > 0) await showDesktopStatus('Waiting for '+turnModel+' to review the last step', generation);
+      if (rounds > 0) await showDesktopStatus('Waiting for '+turnModel+' after: '+(window.orbitLastWhat||'the last step'), generation);
       if (generation !== conversationGeneration) return;
       for (const q of queuedMessages.splice(0)) { if (q.gen === generation) { messages.push({ role: "user", content: midTurnPrefix + q.text }); turnToolGroup = null; } } const roundCap = needsWebLookup ? 12 : 40; const atLimit = roundsWithoutProgress >= 3 || rounds >= roundCap;
       const checkpoint = atLimit
@@ -1226,7 +1241,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       throw error;
     }
     if (generation !== conversationGeneration) return;
-    if (response.stats) recordTurnStats(response.stats, response.content);
+    if (response.stats) recordTurnStats(response.stats, response.content); if (!response.tool_calls?.length && typeof response.content === "string" && /<function=/.test(response.content)) { const parsed = [...response.content.matchAll(/<function=([\w-]+)>([\s\S]*?)<\/function>/g)].map((m) => { const args = {}; for (const p of m[2].matchAll(/<parameter=([\w-]+)>([\s\S]*?)<\/parameter>/g)) args[p[1]] = p[2].replace(/^\n|\n$/g, ""); return { id: createId(), type: "function", function: { name: m[1], arguments: JSON.stringify(args) } }; }); if (parsed.length) response = { ...response, content: response.content.split("<tool_call>")[0].trim(), tool_calls: parsed, message: { role: "assistant", content: "", tool_calls: parsed } }; }
     const noProgress = (roundsWithoutProgress >= 3 || rounds >= (needsWebLookup ? 12 : 40)) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
       if (needsWebLookup && !hasSearchResults) {
@@ -1238,7 +1253,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         }
         return showLookupUnavailable(placeholder);
       }
-      const protocolOnly = !response.content?.trim() || /^\s*<\|[a-z_]+(?:\|>|>)/i.test(response.content || '') || /<\/?tool_?call>|<function=|<parameter=/i.test(response.content || '');
+      const protocolOnly = !response.content?.trim() || /^\s*<\|[a-z_]+(?:\|>|>)/i.test(response.content || '') || /^\s*<(?:\/?tool_?call>|function=|parameter=)/im.test((response.content || '').replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, 'code'));
       if (!noProgress && protocolOnly && !modelFormatRetried) {
         modelFormatRetried = true;
         retryMessage = 'Your reply contained only internal formatting. Continue any unfinished work with the next valid tool call. When the task is finished, report the observed result in plain text.';
@@ -1292,9 +1307,9 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       : (turnToolGroup = createToolGroup(response.tool_calls));
     let previousDesktopActionSucceeded = false;
     let previousToolSucceeded = false;
-    if (response.content) { placeholder.classList.remove('thinking'); setAssistantText(placeholder.querySelector('.bubble'), response.content); }
+    if (response.content) { placeholder.classList.remove('thinking'); setAssistantText(placeholder.querySelector('.bubble'), response.content); const note = document.createElement('div'); note.className = 'tool-group-note'; note.textContent = response.content; toolGroup.items.append(note); }
     for (const [callIndex, call] of response.tool_calls.entries()) {
-      if (excludedTools.includes(call.function.name)) {
+      if (noTools || excludedTools.includes(call.function.name)) {
         messages.push({ role: 'tool', tool_call_id: call.id, content: 'Not run. This tool is disabled by the user for this request. Use an allowed tool or report the blocker.' });
         addActivity('Blocked by request scope: ' + call.function.name);
         previousDesktopActionSucceeded = false;
@@ -1343,7 +1358,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         continue;
       }
       const activityLabel = ({ search_web: 'Searching the web', read_public_page: 'Reading a public page', get_weather: 'Checking the weather', wait_for_window: 'Waiting for window', open_youtube: 'Opening YouTube', run_terminal: 'Running terminal', run_shell: 'Running PowerShell', inspect_desktop: 'Checking desktop', click_ui_element: 'Using desktop control', capture_screen: 'Capturing screen', move_mouse: 'Moving mouse', click_mouse: 'Clicking', scroll_mouse: 'Scrolling', type_text: 'Typing', press_key: 'Pressing a key', hotkey: 'Using keyboard shortcut', read_file: 'Reading file', write_file: 'Writing file', edit_file: 'Editing file', find_files: 'Finding files', list_files: 'Checking files' })[call.function.name] || 'Working on task';
-      workEtaActivity = activityLabel;
+      window.orbitStepNo = (window.orbitStepNo || 0) + 1; workEtaActivity = activityLabel + (() => { try { const a = JSON.parse(call.function.arguments || "{}"); const raw = String(a.path || a.file_path || a.filename || a.command || a.query || a.url || a.pattern || "").split("\n")[0]; const s = (a.command || a.query || a.url) ? raw.slice(0, 40) : raw.split(/[\\/]/).pop().slice(0, 40); return s ? " \u00b7 " + s : ""; } catch { return ""; } })(); window.orbitLastWhat = workEtaActivity;
       updateWorkEta();
       const decision = accessMode === 'full'
         ? await (async () => {
@@ -1430,20 +1445,20 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     if (screenContext) messages.push(screenContext);
     roundsWithoutProgress = madeProgress ? 0 : roundsWithoutProgress + 1;
     const toolStates = [...toolGroup.items.querySelectorAll('.tool-activity-status')].map((item) => item.textContent);
-    const allCompleted = toolStates.length > 0 && toolStates.every((state) => state === 'Completed');
-    const needsAttention =  toolStates.some((state) => state === 'Failed' || state === 'Denied');
+    const lastState = toolStates[toolStates.length - 1]; const allCompleted = toolStates.length > 0 && lastState === 'Completed' && toolStates.every((state) => state === 'Completed' || state === 'Failed');
+    const needsAttention = lastState === 'Failed' || toolStates.includes('Denied');
     const actionCount = toolStates.length || toolGroup.calls.length;
     const commandCount = toolGroup.calls.filter((call) => isShellTool(call.function.name)).length;
     const usedBrowser = toolGroup.calls.some((call) => ['open_spotify', 'open_youtube'].includes(call.function.name));
-    const failedCard = toolGroup.items.querySelector('.tool-activity.failed');
+    const failedCard = lastState === 'Failed' ? [...toolGroup.items.querySelectorAll('.tool-activity.failed')].pop() : null;
     const denied = toolStates.includes('Denied');
     // A round whose calls were all refused has no cards; do not leave it reading "Using tools".
     toolGroup.group.classList.toggle('hide', !toolStates.length);
     toolGroup.summary.textContent = allCompleted
       ? usedBrowser && commandCount ? `Used the browser, ran ${commandCount === 1 ? 'a command' : 'commands'}`
         : usedBrowser ? 'Used the browser'
-          : toolGroup.commandsOnly ? `Ran ${actionCount === 1 ? 'a command' : 'commands'}`
-            : actionCount === 1 ? 'Used a tool' : `Used ${actionCount} tools`
+          : toolGroup.commandsOnly ? `Done \u00b7 ${actionCount} step${actionCount === 1 ? '' : 's'}`
+            : `Done \u00b7 ${actionCount} step${actionCount === 1 ? '' : 's'}`
       : failedCard?.querySelector('.tool-activity-status')?.textContent === 'Failed'
         ? ['Run terminal command', 'Run PowerShell command'].includes(failedCard.querySelector('.tool-activity-summary span')?.textContent) ? 'Command failed' : 'Tool failed'
         : denied ? 'Action denied' : needsAttention ? 'Needs attention'
@@ -1499,7 +1514,7 @@ function navigate(page, historyMode = 'push') {
   $('agentPage').classList.toggle('hide', page !== 'agent');
   $('composerWrap').classList.toggle('hide', page !== 'chat');
   document.querySelectorAll('.sidebar .navrow[data-action^="navigate:"]').forEach((el) => el.classList.toggle('selected', el.dataset.action === 'navigate:' + page));
-  const names = { chat: messages.find((item) => item.role === 'user')?.content?.slice(0, 26) || 'New conversation', agent: 'Activity' };
+  const names = { chat: orbitTitleOf(messages.find((item) => item.role === 'user')?.content).slice(0, 26) || 'New conversation', agent: 'Activity' };
   $('crumbTitle').textContent = names[page];
   document.querySelectorAll('.railbtn[data-action^="navigate:"]').forEach((el) => el.classList.toggle('active', el.dataset.action === 'navigate:' + page));
   updateTitlebarNavigation();
@@ -1604,9 +1619,9 @@ async function connectProvider() {
   }
 }
 function chooseModel(model) { if (!model) return; selectedModel = model; preferredModel = model; modelPreferenceExplicit = true; $('model').value = model; $('modelPicker').value = model; $('activityStatus').textContent = 'Ready · ' + model; addActivity('Selected model ' + model); persistAppSettings(); }
-function addCopyButton(container, text, label = 'Copy') {
+const COPY_SVG = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="9" height="9" rx="2"/><path d="M13 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/></svg>'; const CHECK_SVG = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 10.5 4 4 8-9"/></svg>'; function addCopyButton(container, text, label = 'Copy') {
   const button = document.createElement('button');
-  button.type = 'button'; button.className = 'copy-button'; button.textContent = 'Copy'; button.setAttribute('aria-label', label);
+  button.type = 'button'; button.className = 'copy-button'; button.innerHTML = COPY_SVG; button.setAttribute('aria-label', label);
   button.addEventListener('click', async (event) => {
     event.preventDefault(); event.stopPropagation();
     try {
@@ -1618,17 +1633,17 @@ function addCopyButton(container, text, label = 'Copy') {
       const copied = document.execCommand('copy'); field.remove();
       if (!copied) { toast('Could not copy to clipboard'); return; }
     }
-    button.textContent = 'Copied'; button.classList.add('copied');
-    clearTimeout(button.copyResetTimer); button.copyResetTimer = setTimeout(() => { button.textContent = 'Copy'; button.classList.remove('copied'); }, 1400);
+    button.innerHTML = CHECK_SVG; button.classList.add('copied');
+    clearTimeout(button.copyResetTimer); button.copyResetTimer = setTimeout(() => { button.innerHTML = COPY_SVG; button.classList.remove('copied'); }, 1400);
   });
   container.append(button); return button;
 }
 function appendInlineMarkdown(parent, source) {
-  const pattern = /(\[[^\]\n]+\]\(https:\/\/[^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|(?<![A-Za-z0-9])_[^_]+_(?![A-Za-z0-9])|https?:\/\/[^\s<]+)/g;
+  const pattern = /(\\[*_~`\[\]]|\[[^\]\n]+\]\(https:\/\/(?:[^\s()]|\([^\s()]*\))+\)|`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|(?<![A-Za-z0-9*])\*(?![\s*])(?:[^*\n]*[^\s*])?\*(?![A-Za-z0-9*])|(?<![A-Za-z0-9])_[^_]+_(?![A-Za-z0-9])|https?:\/\/[^\s<]+)/g;
   let cursor = 0;
   for (const match of source.matchAll(pattern)) {
     if (match.index > cursor) parent.append(document.createTextNode(source.slice(cursor, match.index)));
-    const token = match[0];
+    const token = match[0]; if (token.length === 2 && token[0] === '\\') { parent.append(document.createTextNode(token[1])); cursor = match.index + 2; continue; }
     let node;
     if (token.startsWith('[')) { const close = token.indexOf(']('); node = document.createElement('a'); node.href = token.slice(close + 2, -1); node.target = '_blank'; node.rel = 'noopener noreferrer'; node.textContent = token.slice(1, close); }
     else if (token.startsWith('`')) { node = document.createElement('code'); node.textContent = token.slice(1, -1); }
@@ -1636,7 +1651,8 @@ function appendInlineMarkdown(parent, source) {
     else if (token.startsWith('~~')) { node = document.createElement('del'); appendInlineMarkdown(node, token.slice(2, -2)); }
     else if (token.startsWith('*') || token.startsWith('_')) { node = document.createElement('em'); appendInlineMarkdown(node, token.slice(1, -1)); }
     else {
-      const cleanUrl = token.replace(/[),.;!?]+$/, '');
+      let cleanUrl = token.replace(/[,.;!?]+$/, '');
+      while (cleanUrl.endsWith(')') && cleanUrl.split(')').length > cleanUrl.split('(').length) cleanUrl = cleanUrl.slice(0, -1).replace(/[,.;!?]+$/, '');
       const suffix = token.slice(cleanUrl.length);
       node = document.createElement('a'); node.href = cleanUrl; node.target = '_blank'; node.rel = 'noopener noreferrer'; node.textContent = cleanUrl;
       parent.append(node, document.createTextNode(suffix)); cursor = match.index + token.length; continue;
@@ -1696,7 +1712,8 @@ function renderAssistantMarkdown(bubble, source) {
     if (heading) { flushParagraph(); const node = document.createElement('h' + heading[1].length); appendInlineMarkdown(node, heading[2]); bubble.append(node); index += 1; continue; }
     if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[index + 1] || '')) {
       flushParagraph();
-      const cells = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
+      // A pipe inside backticks or written as \| is cell text, not a column break.
+      const cells = (row) => row.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split((row.split('`').length % 2) ? /(?<!\\)\|(?=(?:[^`]*`[^`]*`)*[^`]*$)/ : /(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, '|'));
       const wrap = document.createElement('div'); wrap.style.cssText = 'overflow-x:auto;margin:8px 0';
       const table = document.createElement('table'); table.style.cssText = 'border-collapse:collapse;font-size:13px;min-width:60%';
       const head = document.createElement('tr');
@@ -1709,24 +1726,47 @@ function renderAssistantMarkdown(bubble, source) {
       }
       wrap.append(table); bubble.append(wrap); continue;
     }
+    if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) { flushParagraph(); const rule = document.createElement('hr'); rule.style.cssText = 'border:0;border-top:1px solid rgba(128,128,128,.4);margin:12px 0'; bubble.append(rule); index += 1; continue; }
+    if (/^\s{0,3}>/.test(line)) {
+      flushParagraph(); const quote = document.createElement('blockquote'); quote.style.cssText = 'margin:8px 0;padding-left:12px;border-left:3px solid rgba(128,128,128,.5)';
+      let part = [];
+      const flushPart = () => { if (!part.length) return; const node = document.createElement('p'); appendInlineMarkdown(node, part.join(' ')); quote.append(node); part = []; };
+      while (index < lines.length && /^\s{0,3}>/.test(lines[index])) { const text = lines[index++].replace(/^\s{0,3}(?:>\s?)+/, '').trim(); if (text) part.push(text); else flushPart(); }
+      flushPart(); bubble.append(quote); continue;
+    }
     const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
     const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
     if (unordered || ordered) {
-      flushParagraph(); const isOrdered = Boolean(ordered); const list = document.createElement(isOrdered ? 'ol' : 'ul'); if (isOrdered) { const first = Number(line.match(/^\s*(\d+)/)[1]); if (first > 1) list.start = first; }
+      flushParagraph();
+      const stack = [];
       while (index < lines.length) {
-        const item = lines[index].match(isOrdered ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/);
-        if (!item) break;
-        const li = document.createElement('li'); appendInlineMarkdown(li, item[1]); list.append(li); index += 1;
+        const item = lines[index].match(/^(\s*)(?:([-*+])|(\d+)[.)])\s+(.+)$/);
+        if (!item || /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(lines[index])) break;
+        const indent = item[1].replace(/\t/g, '    ').length; const tag = item[3] ? 'OL' : 'UL';
+        while (stack.length > 1 && indent < stack[stack.length - 1].indent) stack.pop();
+        let top = stack[stack.length - 1];
+        const deeper = top && indent >= top.indent + 2;
+        if (!deeper && stack.length === 1 && top.list.tagName !== tag) break;
+        if (!top || deeper || top.list.tagName !== tag) {
+          const list = document.createElement(tag); if (Number(item[3]) > 1) list.start = Number(item[3]);
+          const next = { list, indent };
+          if (!top) bubble.append(list);
+          else if (deeper) { top.list.lastElementChild.append(list); }
+          else { stack.pop(); stack[stack.length - 1].list.lastElementChild.append(list); }
+          stack.push(next); top = next;
+        }
+        const li = document.createElement('li'); appendInlineMarkdown(li, item[4]); top.list.append(li); index += 1;
       }
-      bubble.append(list); continue;
+      continue;
     }
     if (!line.trim()) { flushParagraph(); index += 1; continue; }
     paragraph.push(line.trim()); index += 1;
   }
   flushParagraph();
   const messageHeader = bubble.closest('.msg')?.querySelector('.who');
-  messageHeader?.querySelectorAll(':scope > .copy-button').forEach((button) => button.remove());
-  addCopyButton(messageHeader || bubble, rawText, 'Copy Orbit response');
+  const msgEl = bubble.closest('.msg'); msgEl?.querySelectorAll('.msg-actions').forEach((row) => row.remove()); messageHeader?.querySelectorAll(':scope > .copy-button').forEach((button) => button.remove()); let actions = bubble; if (msgEl && messageHeader) { actions = document.createElement('div'); actions.className = 'msg-actions'; bubble.after(actions); }
+  addCopyButton(actions, rawText, 'Copy Orbit response');
+  window.orbitSpeak?.(actions, rawText); if (actions !== bubble) { const rb = document.createElement("button"); rb.type = "button"; rb.className = "copy-button retry-button"; rb.title = "Retry"; rb.setAttribute("aria-label", "Retry this reply"); rb.innerHTML = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.8-4.3"/><path d="M16 3.5V6h-2.5"/></svg>'; rb.addEventListener("click", () => { if (busy) { toast("Wait for the current reply to finish"); return; } let i = messages.length - 1; while (i > 0 && messages[i].role !== "user") i -= 1; const raw = i > 0 && typeof messages[i].content === "string" ? messages[i].content.replace(midTurnPrefix, "") : ""; if (!raw) return; if (raw.includes("\n[Attached:")) { toast("Attach the file again to retry"); return; } toast("Retrying"); toast("Retrying"); toast("Retrying"); messages.length = i; const users = [...document.querySelectorAll("#messages .msg.user")]; const lastUser = users[users.length - 1]; while (lastUser && lastUser.nextSibling) lastUser.nextSibling.remove(); nextSendShown = true; $("prompt").value = raw; Promise.resolve().then(() => sendMessage()).catch((e) => toast("Retry failed: " + String(e))); setTimeout(() => { if (!busy) toast("Retry did not send (blocked or error)"); }, 300); }); actions.append(rb); }
 }
 function setAssistantText(bubble, text) { renderAssistantMarkdown(bubble, text); }
 function addMsg(role, text) {
@@ -1743,15 +1783,18 @@ function addMsg(role, text) {
   scheduleWorkspaceBottomScroll(true); return wrapper;
 }
 const midTurnPrefix = "The user sent this while you were working. Finish the current task first, then answer this too: "; let nextSendShown = false; const queuedMessages = []; function queueMessage() { const input = $("prompt"); const text = input.value.trim(); if (!text) return; queuedMessages.push({ text, gen: conversationGeneration }); addMsg("user", text); if (activeAssistantPlaceholder) $("messages").append(activeAssistantPlaceholder); input.value = ""; input.style.height = "auto"; } async function sendMessage() {
-  const input = $('prompt'); const content = input.value.trim(); if (!content || busy) return;
+  const input = $('prompt'); const typed = input.value.trim(); const attached = window.orbitAttachments; const hasMedia = !nextSendShown && Boolean(attached?.count()); if ((!typed && !hasMedia) || busy || window.orbitPickerGuard?.()) return;
+  if (!nextSendShown && attached?.busy()) { toast('Still reading the attachment'); return; }
+  const content = typed || 'Describe what is attached.';
   const literalCommand = /^\/run\s+([\s\S]+)$/i.exec(content)?.[1];
-  const directWeather = !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
+  const directWeather = !hasMedia && !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
   if (((!selectedModel || !isLocalEndpoint(endpoint)) && !literalCommand && !directWeather) || !invoke) { openSettings('providers'); toast('Connect a model first'); return; }
   compactPriorAgentTrace();
   const previousRequest = messages.findLast((item) => item.role === 'user')?.content || '';
-  const useAgentTools = shouldUseAgentTools(content, previousRequest);
+  const useAgentTools = !hasMedia && shouldUseAgentTools(content, previousRequest);
   if (!currentChatId && !incognitoChat) currentChatId = createId();
-  messages.push({ role: 'user', content }); if (nextSendShown) nextSendShown = false; else addMsg('user', content); input.value = ''; input.style.height = 'auto';
+  const media = hasMedia && !literalCommand ? attached.take() : [];
+  messages.push({ role: 'user', content: media.length ? content + '\n' + attached.label(media) : content }); if (nextSendShown) nextSendShown = false; else { const shown = addMsg('user', typed); if (media.length) attached.show(shown.querySelector('.bubble'), media); } input.value = ''; input.style.height = 'auto';
   saveCurrentChat();
   if (activePage !== 'chat') navigate('chat'); else navigate('chat');
   busy = true; renderHistory(); $('activityStatus').textContent = 'Starting ' + selectedModel + ' if idle…'; $('activityStatus').classList.add('working'); $('composerWrap').classList.add('is-working');
@@ -1777,17 +1820,17 @@ const midTurnPrefix = "The user sent this while you were working. Finish the cur
       return;
     }
     if (useAgentTools) await runAgent(placeholder, generation, previousRequest);
-    else await runDirectChat(placeholder, generation);
+    else await runDirectChat(placeholder, generation, media);
     if (generation === conversationGeneration) {
       const seconds = Math.max(0, (performance.now() - turnStartedAt) / 1000);
-      const meta = document.createElement('details');
+      const meta = document.createElement('div');
       meta.className = 'turn-meta turn-stats';
       const summary = document.createElement('summary');
       summary.textContent = `${formatDuration(seconds)} · Performance`;
       const metrics = document.createElement('div');
-      metrics.textContent = turnStatsLabel(seconds);
+      const full = turnStatsLabel(seconds); metrics.textContent = full.split(' \u00b7 ').slice(0, 2).join(' \u00b7 '); meta.title = full;
       meta.append(summary, metrics);
-      placeholder.after(meta);
+      (placeholder.querySelector('.msg-actions') || placeholder).append(meta);
     }
     if (generation === conversationGeneration) $('activityStatus').textContent = 'Reply received from ' + selectedModel;
   } catch (error) {
@@ -1836,7 +1879,7 @@ function openChat(id) {
   cancelConversationWork(); releasePendingApproval();
   currentChatId = chat.id; messages = JSON.parse(JSON.stringify(chat.messages));
   $('messages').replaceChildren();
-  for (const item of messages) if ((item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content) addMsg(item.role, item.content.replace(midTurnPrefix, ''));
+  for (const item of messages) if ((item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content) (() => { const raw = item.content.replace(midTurnPrefix, ''); const mk = item.role === "user" ? /\n\[Attached: ([\s\S]*)\]$/.exec(raw) : null; const row = addMsg(item.role, mk ? raw.slice(0, mk.index) : raw); if (mk) { const chip = document.createElement("div"); chip.textContent = "\u{1F4CE} " + mk[1]; chip.style.cssText = "margin-top:8px;padding:5px 10px;border:1px solid var(--line);border-radius:8px;font-size:12px;width:fit-content;max-width:100%;overflow-wrap:anywhere"; row.querySelector(".bubble").append(chip); } })();
   navigate('chat'); renderHistory(); scheduleWorkspaceBottomScroll(true);
 }
 function deleteChat(id) {
