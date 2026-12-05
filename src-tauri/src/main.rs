@@ -1991,21 +1991,20 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
                 return Ok("The other window said ORBIT-DONE. The relay is finished; stop here.".into());
             }
         }
-        if let Some(newest) = relay_blocks(&text).pop().or_else(|| copy_last_code_block(title_filter)) {
-            let seen = LAST
-                .lock()
-                .map(|last| last.as_deref() == Some(newest.as_str()))
-                .unwrap_or(false);
-            let seen = seen || std::fs::read_to_string(std::env::temp_dir().join("orbit-last.txt")).map(|s| s == newest).unwrap_or(false); if !seen {
+            let key = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut ran: Vec<String> = std::fs::read_to_string(std::env::temp_dir().join("orbit-ran.txt")).unwrap_or_default().split('\u{1}').map(key).collect();
+            ran.extend(std::fs::read_to_string(std::env::temp_dir().join("orbit-last.txt")).ok().map(|s| key(&s)));
+            ran.extend(LAST.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(key));
+            let unseen = |b: &String| !ran.contains(&key(b));
+            if let Some(newest) = relay_blocks(&text).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)) {
                 break newest;
             }
-        }
         if Instant::now() >= deadline {
             return Ok("No new ORBIT-RUN block appeared. The other side may still be writing; call relay_round again, or stop if this keeps happening.".into());
         }
         std::thread::sleep(Duration::from_millis(1500));
     };
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block);
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
 
     let message = if let Some(word) = relay_blocked_word(&block) {
         format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")
