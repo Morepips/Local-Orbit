@@ -354,6 +354,7 @@ function excludedTaskTools(requestText) {
   const noShell = /\b(?:no|without(?: using)?) (?:the )?(?:shell|terminal|powershell|command line)\b|\b(?:do not|don't) (?:run|use) (?:the )?(?:shell|terminal|powershell|commands)\b/i.test(request);
 
   // An explicit "no tools" request removes every tool, so nothing can run.
+  if (/(?:^|[.!?;:] ?)no tools?(?: please)? ?(?:[.,!;:]|$)/i.test(request.trim())) return ['*'];
   if (/\b(?:do not|don['’]?t|without)\s+(?:run|use|call|running|using|calling)\s+(?:any\s+)?tools?\b(?!\s+(?:other than|except|besides|but|like))/i.test(request)) return ['*'];
 
   // Check the mixed scope first so mentioning the GUI after file tools does
@@ -1628,7 +1629,7 @@ function addCopyButton(container, text, label = 'Copy') {
   container.append(button); return button;
 }
 function appendInlineMarkdown(parent, source) {
-  const pattern = /(\[[^\]\n]+\]\(https:\/\/[^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|(?<![A-Za-z0-9])_[^_]+_(?![A-Za-z0-9])|https?:\/\/[^\s<]+)/g;
+  const pattern = /(\[[^\]\n]+\]\(https:\/\/(?:[^\s()]|\([^\s()]*\))+\)|`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|(?<![A-Za-z0-9*])\*(?![\s*])(?:[^*\n]*[^\s*])?\*(?![A-Za-z0-9*])|(?<![A-Za-z0-9])_[^_]+_(?![A-Za-z0-9])|https?:\/\/[^\s<]+)/g;
   let cursor = 0;
   for (const match of source.matchAll(pattern)) {
     if (match.index > cursor) parent.append(document.createTextNode(source.slice(cursor, match.index)));
@@ -1640,7 +1641,8 @@ function appendInlineMarkdown(parent, source) {
     else if (token.startsWith('~~')) { node = document.createElement('del'); appendInlineMarkdown(node, token.slice(2, -2)); }
     else if (token.startsWith('*') || token.startsWith('_')) { node = document.createElement('em'); appendInlineMarkdown(node, token.slice(1, -1)); }
     else {
-      const cleanUrl = token.replace(/[),.;!?]+$/, '');
+      let cleanUrl = token.replace(/[,.;!?]+$/, '');
+      while (cleanUrl.endsWith(')') && cleanUrl.split(')').length > cleanUrl.split('(').length) cleanUrl = cleanUrl.slice(0, -1).replace(/[,.;!?]+$/, '');
       const suffix = token.slice(cleanUrl.length);
       node = document.createElement('a'); node.href = cleanUrl; node.target = '_blank'; node.rel = 'noopener noreferrer'; node.textContent = cleanUrl;
       parent.append(node, document.createTextNode(suffix)); cursor = match.index + token.length; continue;
@@ -1714,16 +1716,38 @@ function renderAssistantMarkdown(bubble, source) {
       }
       wrap.append(table); bubble.append(wrap); continue;
     }
+    if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) { flushParagraph(); const rule = document.createElement('hr'); rule.style.cssText = 'border:0;border-top:1px solid rgba(128,128,128,.4);margin:12px 0'; bubble.append(rule); index += 1; continue; }
+    if (/^\s{0,3}>/.test(line)) {
+      flushParagraph(); const quote = document.createElement('blockquote'); quote.style.cssText = 'margin:8px 0;padding-left:12px;border-left:3px solid rgba(128,128,128,.5)';
+      let part = [];
+      const flushPart = () => { if (!part.length) return; const node = document.createElement('p'); appendInlineMarkdown(node, part.join(' ')); quote.append(node); part = []; };
+      while (index < lines.length && /^\s{0,3}>/.test(lines[index])) { const text = lines[index++].replace(/^\s{0,3}(?:>\s?)+/, '').trim(); if (text) part.push(text); else flushPart(); }
+      flushPart(); bubble.append(quote); continue;
+    }
     const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
     const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
     if (unordered || ordered) {
-      flushParagraph(); const isOrdered = Boolean(ordered); const list = document.createElement(isOrdered ? 'ol' : 'ul'); if (isOrdered) { const first = Number(line.match(/^\s*(\d+)/)[1]); if (first > 1) list.start = first; }
+      flushParagraph();
+      const stack = [];
       while (index < lines.length) {
-        const item = lines[index].match(isOrdered ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/);
-        if (!item) break;
-        const li = document.createElement('li'); appendInlineMarkdown(li, item[1]); list.append(li); index += 1;
+        const item = lines[index].match(/^(\s*)(?:([-*+])|(\d+)[.)])\s+(.+)$/);
+        if (!item || /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(lines[index])) break;
+        const indent = item[1].replace(/\t/g, '    ').length; const tag = item[3] ? 'OL' : 'UL';
+        while (stack.length > 1 && indent < stack[stack.length - 1].indent) stack.pop();
+        let top = stack[stack.length - 1];
+        const deeper = top && indent >= top.indent + 2;
+        if (!deeper && stack.length === 1 && top.list.tagName !== tag) break;
+        if (!top || deeper || top.list.tagName !== tag) {
+          const list = document.createElement(tag); if (Number(item[3]) > 1) list.start = Number(item[3]);
+          const next = { list, indent };
+          if (!top) bubble.append(list);
+          else if (deeper) { top.list.lastElementChild.append(list); }
+          else { stack.pop(); stack[stack.length - 1].list.lastElementChild.append(list); }
+          stack.push(next); top = next;
+        }
+        const li = document.createElement('li'); appendInlineMarkdown(li, item[4]); top.list.append(li); index += 1;
       }
-      bubble.append(list); continue;
+      continue;
     }
     if (!line.trim()) { flushParagraph(); index += 1; continue; }
     paragraph.push(line.trim()); index += 1;
