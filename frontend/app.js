@@ -827,6 +827,7 @@ function createToolGroup(calls) {
   return { group, summary, items, calls, commandsOnly };
 }
 function appendToolGroupCalls(toolGroup, calls) {
+  toolGroup.group.classList.remove('hide');
   toolGroup.calls.push(...calls);
   toolGroup.commandsOnly = toolGroup.calls.every((call) => isShellTool(call.function.name));
   toolGroup.summary.textContent = toolGroup.commandsOnly ? 'Running commands…' : 'Using tools…';
@@ -1149,7 +1150,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     'Give a brief answer with direct links to results that support the findings. Search snippets and truncated page excerpts are limited evidence. Do not treat the newest item you happened to read as the latest if the search results suggest a newer one. Never claim to have read the full pages or cite a link absent from the request and tool results. For dated rankings or records, confirm the source covers the requested period. Do not substitute older figures. If results do not establish a claim, say what remains uncertain.'
   );
   if (isMusicRequest) rules.push('For music, use only the service the user names. Use open_youtube only when they ask to play or watch on YouTube, and open_spotify only when they ask for Spotify. Follow the tool result exactly; never claim playback unless confirmed. Do not inspect or click Spotify after open_spotify.');
-  if (!excludedTools.includes('run_terminal')) rules.push("For any question about this computer (installed software, driver or app versions, hardware, files, processes), never tell the user to run a command. Call run_terminal yourself and answer from its output. The shell is Windows PowerShell 5.1.");
+  if (!excludedTools.includes('run_terminal')) rules.push("For any question about this computer (installed software, driver or app versions, hardware, files, processes), never tell the user to run a command. Call run_terminal yourself and answer from its output. The shell is Windows PowerShell 5.1. To list open windows use inspect_desktop or Get-Process | Where-Object MainWindowTitle, never Add-Type with C# code, which fails on PowerShell 5.1. To read display resolution or scale, use inspect_desktop on the Settings window or Get-CimInstance Win32_VideoController. The terminal working_directory does not expand variables like $env:TEMP, so pass a full path or use Set-Location inside the command.");
   if (excludedTools.length) rules.push(`The user's tool restrictions take precedence. These tools are disabled for this request: ${excludedTools.join(', ')}. If the allowed tools cannot finish, report the blocker.`);
   if (needsDesktop && !isProcessRequest) {
     rules.push(`Send at most ${desktopButtonBatchLimit} named button clicks per response. For repeated input, check the actual result after each batch before resuming. Never count an action marked "Not run" as completed. Before reporting success, inspect the app and verify the requested final state. To verify an edit, read the actual text. A tab name, character count, or successful keystroke cannot verify the document contents. If the accessibility result omits the text, read it from a fresh screenshot or report that verification is incomplete.`);
@@ -1186,7 +1187,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       updateWorkEta();
       if (rounds > 0) await showDesktopStatus('Waiting for '+turnModel+' to review the last step', generation);
       if (generation !== conversationGeneration) return;
-      for (const q of queuedMessages.splice(0)) { if (q.gen === generation) messages.push({ role: "user", content: q.text }); } const roundCap = needsWebLookup ? 12 : 40; const atLimit = roundsWithoutProgress >= 3 || rounds >= roundCap;
+      for (const q of queuedMessages.splice(0)) { if (q.gen === generation) { messages.push({ role: "user", content: midTurnPrefix + q.text }); turnToolGroup = null; } } const roundCap = needsWebLookup ? 12 : 40; const atLimit = roundsWithoutProgress >= 3 || rounds >= roundCap;
       const checkpoint = atLimit
         ? 'The tool budget is exhausted. Reply without tool calls. State what the observed results confirmed, the specific failure, and what remains. Do not assume completion.'
         : rounds >= 32 ? 'The tool budget is nearly exhausted. Use the next tool call for the remaining action or final verification. Reuse evidence already collected.'
@@ -1237,7 +1238,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         }
         return showLookupUnavailable(placeholder);
       }
-      const protocolOnly = !response.content?.trim() || /^\s*<\|[a-z_]+(?:\|>|>)/i.test(response.content || '');
+      const protocolOnly = !response.content?.trim() || /^\s*<\|[a-z_]+(?:\|>|>)/i.test(response.content || '') || /<\/?tool_?call>|<function=|<parameter=/i.test(response.content || '');
       if (!noProgress && protocolOnly && !modelFormatRetried) {
         modelFormatRetried = true;
         retryMessage = 'Your reply contained only internal formatting. Continue any unfinished work with the next valid tool call. When the task is finished, report the observed result in plain text.';
@@ -1436,6 +1437,8 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     const usedBrowser = toolGroup.calls.some((call) => ['open_spotify', 'open_youtube'].includes(call.function.name));
     const failedCard = toolGroup.items.querySelector('.tool-activity.failed');
     const denied = toolStates.includes('Denied');
+    // A round whose calls were all refused has no cards; do not leave it reading "Using tools".
+    toolGroup.group.classList.toggle('hide', !toolStates.length);
     toolGroup.summary.textContent = allCompleted
       ? usedBrowser && commandCount ? `Used the browser, ran ${commandCount === 1 ? 'a command' : 'commands'}`
         : usedBrowser ? 'Used the browser'
@@ -1621,7 +1624,7 @@ function addCopyButton(container, text, label = 'Copy') {
   container.append(button); return button;
 }
 function appendInlineMarkdown(parent, source) {
-  const pattern = /(\[[^\]\n]+\]\(https:\/\/[^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|_[^_]+_|https?:\/\/[^\s<]+)/g;
+  const pattern = /(\[[^\]\n]+\]\(https:\/\/[^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|(?<![A-Za-z0-9])_[^_]+_(?![A-Za-z0-9])|https?:\/\/[^\s<]+)/g;
   let cursor = 0;
   for (const match of source.matchAll(pattern)) {
     if (match.index > cursor) parent.append(document.createTextNode(source.slice(cursor, match.index)));
@@ -1691,6 +1694,21 @@ function renderAssistantMarkdown(bubble, source) {
     }
     const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+)$/);
     if (heading) { flushParagraph(); const node = document.createElement('h' + heading[1].length); appendInlineMarkdown(node, heading[2]); bubble.append(node); index += 1; continue; }
+    if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[index + 1] || '')) {
+      flushParagraph();
+      const cells = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
+      const wrap = document.createElement('div'); wrap.style.cssText = 'overflow-x:auto;margin:8px 0';
+      const table = document.createElement('table'); table.style.cssText = 'border-collapse:collapse;font-size:13px;min-width:60%';
+      const head = document.createElement('tr');
+      for (const cell of cells(line)) { const th = document.createElement('th'); th.style.cssText = 'text-align:left;padding:6px 12px;border-bottom:1px solid rgba(255,255,255,.25)'; appendInlineMarkdown(th, cell); head.append(th); }
+      table.append(head); index += 2;
+      while (index < lines.length && /^\s*\|.*\|\s*$/.test(lines[index])) {
+        const tr = document.createElement('tr');
+        for (const cell of cells(lines[index])) { const td = document.createElement('td'); td.style.cssText = 'padding:6px 12px;border-bottom:1px solid rgba(255,255,255,.1)'; appendInlineMarkdown(td, cell); tr.append(td); }
+        table.append(tr); index += 1;
+      }
+      wrap.append(table); bubble.append(wrap); continue;
+    }
     const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
     const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
     if (unordered || ordered) {
@@ -1724,7 +1742,7 @@ function addMsg(role, text) {
   else bubble.textContent = text;
   scheduleWorkspaceBottomScroll(true); return wrapper;
 }
-let nextSendShown = false; const queuedMessages = []; function queueMessage() { const input = $("prompt"); const text = input.value.trim(); if (!text) return; queuedMessages.push({ text, gen: conversationGeneration }); addMsg("user", text); if (activeAssistantPlaceholder) $("messages").append(activeAssistantPlaceholder); input.value = ""; input.style.height = "auto"; } async function sendMessage() {
+const midTurnPrefix = "The user sent this while you were working. Finish the current task first, then answer this too: "; let nextSendShown = false; const queuedMessages = []; function queueMessage() { const input = $("prompt"); const text = input.value.trim(); if (!text) return; queuedMessages.push({ text, gen: conversationGeneration }); addMsg("user", text); if (activeAssistantPlaceholder) $("messages").append(activeAssistantPlaceholder); input.value = ""; input.style.height = "auto"; } async function sendMessage() {
   const input = $('prompt'); const content = input.value.trim(); if (!content || busy) return;
   const literalCommand = /^\/run\s+([\s\S]+)$/i.exec(content)?.[1];
   const directWeather = !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
@@ -1818,7 +1836,7 @@ function openChat(id) {
   cancelConversationWork(); releasePendingApproval();
   currentChatId = chat.id; messages = JSON.parse(JSON.stringify(chat.messages));
   $('messages').replaceChildren();
-  for (const item of messages) if ((item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content) addMsg(item.role, item.content);
+  for (const item of messages) if ((item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content) addMsg(item.role, item.content.replace(midTurnPrefix, ''));
   navigate('chat'); renderHistory(); scheduleWorkspaceBottomScroll(true);
 }
 function deleteChat(id) {

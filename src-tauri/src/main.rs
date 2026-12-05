@@ -3122,6 +3122,8 @@ pub fn run() {
     #[cfg(windows)]
     let _ = enigo::set_dpi_awareness();
     tauri::Builder::default()
+        // Raw Input device events hide keys from other apps' hooks while Orbit is focused.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
