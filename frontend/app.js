@@ -353,6 +353,9 @@ function excludedTaskTools(requestText) {
   const desktopOnly = new RegExp(`\\b(?:${only}${desktop}\\b(?!(?: tools| controls| gui)? (?:and|or) )|${desktop} only\\b)`, 'i').test(request);
   const noShell = /\b(?:no|without(?: using)?) (?:the )?(?:shell|terminal|powershell|command line)\b|\b(?:do not|don't) (?:run|use) (?:the )?(?:shell|terminal|powershell|commands)\b/i.test(request);
 
+  // An explicit "no tools" request removes every tool, so nothing can run.
+  if (/\b(?:do not|don['’]?t|without)\s+(?:run|use|call|running|using|calling)\s+(?:any\s+)?tools?\b(?!\s+(?:other than|except|besides|but|like))/i.test(request)) return ['*'];
+
   // Check the mixed scope first so mentioning the GUI after file tools does
   // not disable file access that the user explicitly allowed.
   if (fileAndDesktopOnly) return ['run_shell', 'run_terminal', 'search_web', 'open_youtube', 'open_spotify'];
@@ -1116,10 +1119,11 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   const isProcessRequest = isProcessListRequest(currentRequest);
   const isMusicRequest = /\b(play|listen|song|music|track)\b/i.test(currentRequest);
   const excludedTools = excludedTaskTools(currentRequest);
-  if (forbidsWebLookup(currentRequest)) excludedTools.push('search_web', 'read_public_page', 'get_weather');
+  const noTools = excludedTools.includes('*');
+  if (forbidsWebLookup(currentRequest) || noTools) excludedTools.push('search_web', 'read_public_page', 'get_weather');
   const isWeatherRequest = !excludedTools.includes('get_weather') && isCurrentWeatherRequest(currentRequest);
   const needsWebLookup = !excludedTools.includes('search_web') && requestNeedsWebLookup(currentRequest, previousRequest) && !isWeatherRequest;
-  const needsDesktop = !needsWebLookup && requestNeedsDesktopTools(currentRequest);
+  const needsDesktop = !noTools && !needsWebLookup && requestNeedsDesktopTools(currentRequest);
   if (needsDesktop && !isProcessRequest && !isMusicRequest && desktopEnabled) {
     await showDesktopStatus('Waiting for '+selectedModel+' to plan the first step', generation, true);
     if (generation !== conversationGeneration) return;
@@ -1238,7 +1242,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         }
         return showLookupUnavailable(placeholder);
       }
-      const protocolOnly = !response.content?.trim() || /^\s*<\|[a-z_]+(?:\|>|>)/i.test(response.content || '') || /<\/?tool_?call>|<function=|<parameter=/i.test(response.content || '');
+      const protocolOnly = !response.content?.trim() || /^\s*<\|[a-z_]+(?:\|>|>)/i.test(response.content || '') || /^\s*<(?:\/?tool_?call>|function=|parameter=)/im.test((response.content || '').replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, 'code'));
       if (!noProgress && protocolOnly && !modelFormatRetried) {
         modelFormatRetried = true;
         retryMessage = 'Your reply contained only internal formatting. Continue any unfinished work with the next valid tool call. When the task is finished, report the observed result in plain text.';
@@ -1294,7 +1298,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     let previousToolSucceeded = false;
     if (response.content) { placeholder.classList.remove('thinking'); setAssistantText(placeholder.querySelector('.bubble'), response.content); }
     for (const [callIndex, call] of response.tool_calls.entries()) {
-      if (excludedTools.includes(call.function.name)) {
+      if (noTools || excludedTools.includes(call.function.name)) {
         messages.push({ role: 'tool', tool_call_id: call.id, content: 'Not run. This tool is disabled by the user for this request. Use an allowed tool or report the blocker.' });
         addActivity('Blocked by request scope: ' + call.function.name);
         previousDesktopActionSucceeded = false;
@@ -1696,7 +1700,8 @@ function renderAssistantMarkdown(bubble, source) {
     if (heading) { flushParagraph(); const node = document.createElement('h' + heading[1].length); appendInlineMarkdown(node, heading[2]); bubble.append(node); index += 1; continue; }
     if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[index + 1] || '')) {
       flushParagraph();
-      const cells = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
+      // A pipe inside backticks or written as \| is cell text, not a column break.
+      const cells = (row) => row.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split((row.split('`').length % 2) ? /(?<!\\)\|(?=(?:[^`]*`[^`]*`)*[^`]*$)/ : /(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, '|'));
       const wrap = document.createElement('div'); wrap.style.cssText = 'overflow-x:auto;margin:8px 0';
       const table = document.createElement('table'); table.style.cssText = 'border-collapse:collapse;font-size:13px;min-width:60%';
       const head = document.createElement('tr');
