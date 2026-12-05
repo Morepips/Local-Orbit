@@ -190,7 +190,7 @@ pub fn plan_capture(
     }
     if x >= preview.0 || y >= preview.1 {
         return Err(format!(
-            "The zoom region starts outside the capture. Valid x is 0 through {}, and y is 0 through {}.",
+            "The zoom region starts outside the capture. region is measured in the screenshot pixels you were shown, not in screen or accessibility coordinates. Valid x is 0 through {}, and y is 0 through {}.",
             preview.0 - 1,
             preview.1 - 1
         ));
