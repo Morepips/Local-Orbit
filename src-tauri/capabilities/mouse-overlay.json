@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "mouse-overlay",
   "description": "Receive mouse activity and pointer feedback from Orbit.",
-  "windows": ["mouse-activity-overlay"],
+  "windows": ["mouse-activity-overlay-*"],
   "permissions": ["core:event:allow-listen"]
 }
