@@ -2006,7 +2006,7 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
     };
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
 
-    let message = if let Some(word) = relay_blocked_word(&block) {
+    let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); let message = if let Some(word) = (if full { None } else { relay_blocked_word(&block).or_else(|| (!relay_read_only(&block)).then(|| "a command that is not read-only (Full access runs it)".to_string())) }) {
         format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")
     } else {
         let output = match shell_tool::run(&block, 90, false) {
@@ -3995,4 +3995,31 @@ fn save_handoff(title_filter: &str, control_name: &str, state: &AgentState) -> R
         }
     }
     Ok("USAGE LIMIT. No handoff reply arrived, nothing saved. ".into())
+}
+
+#[cfg(windows)]
+fn relay_read_only(block: &str) -> bool {
+    block.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).all(|line| {
+        let l = line.to_ascii_lowercase();
+        let chained = l.contains([';', '&', '|', '(', ')', '{', '}', '$', '`', '>', '<', '@']);
+        let risky = l.contains("--output") || l.contains("--ext-diff") || l.contains("--textconv") || l.contains("\\\\");
+        let words: Vec<&str> = l.split_whitespace().collect();
+        let known = match words.as_slice() {
+            ["git", "status" | "log", ..] => true,
+            [first, ..] => ["get-content", "select-string", "get-childitem", "get-item", "test-path", "get-date"].contains(first),
+            [] => false,
+        };
+        known && !chained && !risky
+    })
+}
+
+#[cfg(all(test, windows))]
+mod relay_read_only_tests {
+    #[test]
+    fn only_plain_reads_pass() {
+        assert!(super::relay_read_only("# note\ngit status\nGet-Content a.txt"));
+        for bad in ["git status; whoami", "git log --output=x", "Get-Content (whoami)", "whoami", "git status\rwhoami"] {
+            assert!(!super::relay_read_only(bad), "{bad}");
+        }
+    }
 }
