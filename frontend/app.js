@@ -32,6 +32,8 @@ function stallMessage(failedCalls, stalledRounds) {
 const defaults = { theme: 'midnight', colorScheme: 'system', font: 'system', codeFont: 'cascadia', terminalFont: 'cascadia', zoom: 100, reduceMotion: false, textSize: 14, opacity: 97, blur: 22, bubble: '#253a34', assistantBubble: '#315244', bubbleShape: 14, background: '', backgroundFit: 'cover', backgroundBlur: 8, smartBackground: true };
 const themes = ['midnight', 'nebula', 'rose', 'arctic', 'moss', 'ember', 'oled', 'glass', 'light', 'glass-light', 'graphite', 'deep-sea', 'paper'];
 const localApiPresets = {
+  'local-gateway': 'http://127.0.0.1:1235/v1',
+  polystrata: 'http://127.0.0.1:8080/v1',
   ollama: 'http://127.0.0.1:11434/v1',
   'lm-studio': 'http://127.0.0.1:1234/v1',
   'llama-cpp': 'http://127.0.0.1:8080/v1',
@@ -1307,7 +1309,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       : (turnToolGroup = createToolGroup(response.tool_calls));
     let previousDesktopActionSucceeded = false;
     let previousToolSucceeded = false;
-    if (response.content) { placeholder.classList.remove('thinking'); setAssistantText(placeholder.querySelector('.bubble'), response.content); const note = document.createElement('div'); note.className = 'tool-group-note'; note.textContent = response.content; toolGroup.items.append(note); }
+    if (response.content) { placeholder.classList.remove('thinking'); const nt = response.content.trim(); const nr = window.orbitNarr; if (nr && nr.tg === turnToolGroup && nr.text.length < 500 && nt.length < 200) { nr.text += '\n\n' + nt; setAssistantText(nr.ph.querySelector('.bubble'), nr.text); } else { setAssistantText(placeholder.querySelector('.bubble'), nt); window.orbitNarr = { tg: turnToolGroup, ph: placeholder, text: nt }; placeholder = addMsg('assistant', 'Thinking\u2026'); activeAssistantPlaceholder = placeholder; } const note = document.createElement('div'); note.className = 'tool-group-note'; note.textContent = response.content; toolGroup.items.append(note); }
     for (const [callIndex, call] of response.tool_calls.entries()) {
       if (noTools || excludedTools.includes(call.function.name)) {
         messages.push({ role: 'tool', tool_call_id: call.id, content: 'Not run. This tool is disabled by the user for this request. Use an allowed tool or report the blocker.' });
@@ -1800,7 +1802,7 @@ const midTurnPrefix = "The user sent this while you were working. Finish the cur
   busy = true; renderHistory(); $('activityStatus').textContent = 'Starting ' + selectedModel + ' if idle…'; $('activityStatus').classList.add('working'); $('composerWrap').classList.add('is-working');
   invoke('set_agent_working', { working: true }).catch((error) => { addActivity('Windows could not hold the computer awake for this request: ' + String(error)); });
   addActivity('Sending your message to ' + selectedModel);
-  const placeholder = addMsg('assistant', 'Thinking…');
+  let placeholder = addMsg('assistant', 'Thinking…');
   activeAssistantPlaceholder = placeholder; setSendButtonWorking(true);
   const generation = ++conversationGeneration;
   lastPointerFeedbackAt = -Infinity;
@@ -2313,7 +2315,7 @@ async function detectServers() {
   out.textContent = 'Scanning local ports...';
   try {
     const found = await invoke('detect_local_servers');
-    if (!found.length) { out.textContent = 'No local model servers found. Start LM Studio, Ollama or llama.cpp, then scan again.'; return; }
+    if (!found.length) { out.textContent = 'No local model servers found. Start your server, then scan again.'; return; }
     $('endpoint').value = found[0].endpoint;
     out.textContent = 'Found: ' + found.map((s) => s.name + ' (' + s.endpoint + ', ' + s.models.length + ' models)').join('; ') + '. Filled in the first one. Press Connect and list models.';
   } catch (error) { out.textContent = 'Scan failed: ' + String(error); }
@@ -2330,13 +2332,19 @@ async function firstRunSetup() {
   card.append(text, row); document.body.append(card);
   const button = (label, onClick) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'actionbtn'; b.textContent = label; b.addEventListener('click', onClick); return b; };
   const dismiss = button('Dismiss', () => card.remove());
-  const nameOf = (s) => { const port = Number((s.endpoint.match(/:(\d+)\//) || [])[1]); return port === 11434 ? 'Ollama' : port === 1234 ? 'LM Studio' : port === 8080 ? 'llama.cpp' : 'a server on port ' + port; };
+  const nameOf = (server) => {
+    const port = new URL(server.endpoint).port;
+    if (port === '1235') return 'the local gateway';
+    if (port === '11434') return 'Ollama';
+    if (port === '1234') return 'LM Studio';
+    return 'a local server on port ' + port;
+  };
   const scan = async () => {
     row.replaceChildren(); text.textContent = 'Looking for a local model server...';
     let found = [];
     try { found = await invoke('detect_local_servers'); } catch { found = []; }
     if (!found.length) {
-      text.textContent = 'No local model server found. Start one like Ollama (ollama.com) or LM Studio (lmstudio.ai), then scan again.';
+      text.textContent = 'No local model server found. Start your server, then scan again.';
       row.append(button('Scan again', scan), dismiss); return;
     }
     const s = found[0];

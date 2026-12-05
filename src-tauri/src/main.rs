@@ -557,7 +557,7 @@ fn client() -> Result<Client, String> {
                 .connect_timeout(Duration::from_secs(3))
                 // Keep local model cold starts supported while reusing pooled
                 // connections between model turns.
-                .timeout(Duration::from_secs(300))
+                .timeout(Duration::from_secs(900))
                 .no_proxy()
                 .redirect(Policy::none())
                 .build()
@@ -2448,7 +2448,7 @@ async fn agent_chat_inner(
         body["tool_choice"] = json!("required");
     }
     let chat_started = Instant::now();
-    let send = |body: &Value| client().map(|client| client.post(url.clone()).timeout(Duration::from_secs(180)).json(body).send());
+    let send = |body: &Value| client().map(|client| client.post(url.clone()).timeout(Duration::from_secs(900)).json(body).send());
     let mut response = send(&body)?.await.map_err(|e| local_ai_error(&e))?;
     // Some servers reject "required", so fall back to the normal setting.
     if require_tool && !response.status().is_success() {
