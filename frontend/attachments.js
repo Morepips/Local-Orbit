@@ -1,6 +1,6 @@
 // Images, video frames and text files attached to the next message. Nothing is saved to disk.
 const ORBIT_SPK_SVG = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8v4h3l4 3V5L6 8H3z"/><path d="M13 7.5a3.5 3.5 0 0 1 0 5"/></svg>'; const ORBIT_STOP_SVG = '<svg viewBox="0 0 20 20" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="10" height="10" rx="2"/></svg>'; window.orbitAttachments = (() => {
-  const MAX_ITEMS = 4, FRAMES = 12, MAX_TEXT = 100 * 1024;
+  const MAX_ITEMS = 8, FRAMES = 12, MAX_TEXT = 100 * 1024;
   const TEXT = /\.(txt|md|json|csv|log|js|ts|jsx|tsx|py|rs|ps1|cmd|bat|sh|toml|ya?ml|xml|html|css|c|h|cpp|cs|java|go|rb|php|sql|ini|cfg)$/i;
   const supported = (file) => /^(image|video)\//.test(file.type) || file.type.startsWith('text/') || TEXT.test(file.name) || !/[^.]\.[^.]+$/.test(file.name);
   let items = [], loading = 0;
@@ -62,10 +62,20 @@ const ORBIT_SPK_SVG = '<svg viewBox="0 0 20 20" width="14" height="14" fill="non
       loading -= 1; draw();
     }
   }
-  function thumbnail(url) { const image = document.createElement('img'); image.src = url; image.style.cssText = 'height:56px;max-width:110px;object-fit:cover;border-radius:8px'; return image; }
+  function thumbnail(url) { const image = document.createElement('img'); image.src = url; image.style.cssText = 'height:84px;max-width:200px;object-fit:contain;border-radius:10px'; return image; }
+  function fileCard(item) {
+    const card = document.createElement('div'); card.title = item.name; card.style.cssText = 'width:170px;padding:8px 10px;border:1px solid var(--line);border-radius:12px;background:#ffffff0d;font-size:12px;cursor:pointer;text-align:left';
+    const body = document.createElement('div'); body.textContent = (item.text || '').slice(0, 20000).replace(/^\s+/, '').replace(/\n\s*\n+/g, '\n'); body.style.cssText = 'max-height:5.4em;overflow:hidden;white-space:pre-wrap;word-break:break-word;line-height:1.35;opacity:.85';
+    const ext = (item.name.match(/\.([^.]+)$/) || [])[1];
+    const tag = document.createElement('span'); tag.textContent = item.pasted ? 'PASTED' : (ext ? ext.toUpperCase() : 'FILE'); tag.style.cssText = 'display:inline-block;margin-top:8px;padding:2px 8px;border-radius:999px;background:#ffffff1f;font-size:11px;font-weight:700;letter-spacing:.04em';
+    const label = document.createElement('span'); label.textContent = item.pasted ? '' : item.name; label.style.cssText = 'margin-left:6px;opacity:.8;font-size:11px;overflow-wrap:anywhere';
+    let open = false;
+    card.addEventListener('click', () => { open = !open; card.style.width = open ? 'min(520px,100%)' : '170px'; body.style.maxHeight = open ? '320px' : '5.4em'; body.style.overflow = open ? 'auto' : 'hidden'; });
+    card.append(body, tag, label); return card;
+  }
   function preview(item) {
     if (item.kind !== 'file') return thumbnail(item.urls[0]);
-    const chip = document.createElement('span'); chip.textContent = '📄 ' + item.name; chip.style.cssText = 'padding:6px 10px;border:1px solid var(--line);border-radius:8px;font-size:12px'; return chip;
+    return fileCard(item);
   }
   function draw() {
     tray.replaceChildren(...items.map((item, index) => {
@@ -77,7 +87,16 @@ const ORBIT_SPK_SVG = '<svg viewBox="0 0 20 20" width="14" height="14" fill="non
   }
   input.addEventListener('paste', (event) => {
     const files = [...(event.clipboardData?.files || [])].filter((file) => /^(image|video)\//.test(file.type));
-    if (files.length) { event.preventDefault(); add(files); }
+    if (files.length) { event.preventDefault(); add(files); return; }
+    const text = event.clipboardData?.getData('text/plain') || '';
+    if (text.length > 500 || text.split('\n').length > 8) {
+      if (text.length > MAX_TEXT) { note('Paste is over 100 KB, so it went in as plain text'); return; }
+      if (items.length + loading >= MAX_ITEMS) { note('Up to ' + MAX_ITEMS + ' attachments per message'); return; }
+      event.preventDefault();
+      const n = items.filter((item) => item.pasted).length + 1;
+      items.push({ kind: 'file', name: n > 1 ? 'Pasted text ' + n : 'Pasted text', urls: [], text, pasted: true });
+      draw();
+    }
   });
   // A full-window hint while files are dragged over Orbit, including over the message box.
   const hint = document.createElement('div'); hint.textContent = 'Drop photos or files to attach';
