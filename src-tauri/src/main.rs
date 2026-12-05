@@ -3771,7 +3771,7 @@ pub fn run() {
         })
         .manage(AgentState::default())
         .manage(MouseOverlayState::default())
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(tauri::generate_handler![take_resume_flag, 
             app_build_info,
             read_image_data_url,
             check_for_update,
@@ -3967,3 +3967,14 @@ fn local_ai_error(e: &reqwest::Error) -> String {
 
 mod wait_tool;
 mod weather_tool;
+
+#[tauri::command]
+fn take_resume_flag() -> bool {
+    let path = std::env::temp_dir().join("orbit-resume.flag");
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < 1800);
+    std::fs::remove_file(&path).is_ok() && fresh
+}
