@@ -1997,7 +1997,7 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
             ran.extend(LAST.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(key));
             let unseen = |b: &String| !ran.contains(&key(b));
             if let Some(newest) = relay_blocks(&text).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)) {
-                break newest;
+                std::thread::sleep(Duration::from_secs(8)); state.require_running_turn()?; let (_, again) = window_page_text(title_filter)?; if relay_blocks(&again).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)).as_ref() == Some(&newest) { break newest; }
             }
         if Instant::now() >= deadline {
             return Ok("No new ORBIT-RUN block appeared. The other side may still be writing; call relay_round again, or stop if this keeps happening.".into());
