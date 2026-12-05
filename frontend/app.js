@@ -2379,3 +2379,12 @@ async function firstRunSetup() {
   await scan();
 }
 setTimeout(firstRunSetup, 1200);
+
+setTimeout(async () => {
+  try {
+    if (await invoke('take_resume_flag') && !$('prompt').value.trim()) {
+      $('prompt').value = 'Finish this task in Claude.';
+      await sendMessage();
+    }
+  } catch (error) { console.error(error); }
+}, 6000);
