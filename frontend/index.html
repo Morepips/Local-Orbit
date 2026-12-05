@@ -79,6 +79,7 @@
           <div class="suggestions" aria-label="Try a prompt">
             <button class="suggestion" data-prompt="Help me plan this task, then work through it step by step and verify the result.">Plan and finish a task <span>↗</span></button>
             <button class="suggestion" data-prompt="Help me understand this error and suggest the smallest safe fix.">Understand an error <span>↗</span></button>
+            <button class="suggestion" data-prompt="Run a read-only security check of this PC with PowerShell: Defender status and last scan, firewall profiles, listening TCP ports with their process names, members of the local Administrators group, and recent updates. Change nothing. Summarize risks and suggested fixes.">Security check this PC <span>↗</span></button>
             <button class="suggestion" data-prompt="Look at the current desktop and help me complete what I’m doing.">Work with my desktop <span>↗</span></button>
           </div>
           <div class="welcome-privacy" id="welcomePrivacy"><span class="privacy-dot"></span>History is on · chats saved locally</div>
@@ -232,5 +233,6 @@
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./app.js"></script>
+  <script src="attachments.js"></script>
 </body>
 </html>
