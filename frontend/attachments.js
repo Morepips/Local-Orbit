@@ -7,22 +7,13 @@ window.orbitAttachments = (() => {
   const input = document.getElementById('prompt');
   const tray = document.createElement('div'); tray.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px';
   const picker = document.createElement('input'); picker.type = 'file'; picker.accept = 'image/*,video/*,text/*,' + TEXT.source.slice(3, -2).replace('ya?ml', 'yaml|yml').split('|').map((ext) => '.' + ext).join(','); picker.multiple = true; picker.hidden = true;
-  const button = document.createElement('button'); button.type = 'button'; button.className = 'access-mode'; button.innerHTML = '<span class="plus">＋</span>'; button.title = 'Add files and more'; button.setAttribute('aria-label', button.title);
-  const menu = document.createElement('div'); menu.setAttribute('role', 'menu');
-  menu.style.cssText = 'position:absolute;bottom:100%;left:0;margin-bottom:6px;display:none;flex-direction:column;min-width:230px;padding:6px;border:1px solid var(--line);border-radius:12px;background:var(--panel);box-shadow:0 14px 40px #0006;z-index:6';
-  const open = (show) => { menu.style.display = show ? 'flex' : 'none'; button.setAttribute('aria-expanded', String(show)); };
-  const entry = (label, run) => { const item = document.createElement('button'); item.type = 'button'; item.setAttribute('role', 'menuitem'); item.className = 'toolbtn'; item.style.textAlign = 'left'; item.textContent = label; item.addEventListener('click', () => { open(false); run(); }); menu.append(item); };
-  entry('Upload files    Ctrl+U', () => picker.click());
-  entry('Security check this PC', () => { input.value = document.querySelector('[data-prompt^="Run a read-only security"]').dataset.prompt; input.focus(); input.dispatchEvent(new Event('input', { bubbles: true })); });
-  button.setAttribute('aria-haspopup', 'menu');
-  button.addEventListener('click', () => { if (typeof closeAccessMenu === 'function') closeAccessMenu(); open(menu.style.display === 'none'); });
-  document.addEventListener('click', (event) => { if (!button.contains(event.target) && !menu.contains(event.target)) open(false); });
+  const button = document.createElement('button'); button.type = 'button'; button.className = 'access-mode'; button.innerHTML = '<span class="plus">＋</span>'; button.title = 'Upload files (Ctrl+U)'; button.setAttribute('aria-label', button.title);
+  button.addEventListener('click', () => { if (typeof closeAccessMenu === 'function') closeAccessMenu(); picker.click(); });
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') open(false);
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'u') { event.preventDefault(); picker.click(); }
   });
   picker.addEventListener('change', () => { add([...picker.files]); picker.value = ''; });
-  document.querySelector('.access-control').prepend(button, picker, menu);
+  document.querySelector('.access-control').prepend(button, picker);
   input.closest('.composer').prepend(tray);
 
   const note = (text) => (typeof toast === 'function' ? toast(text) : console.warn(text));
@@ -88,8 +79,16 @@ window.orbitAttachments = (() => {
     const files = [...(event.clipboardData?.files || [])].filter((file) => /^(image|video)\//.test(file.type));
     if (files.length) { event.preventDefault(); add(files); }
   });
-  document.addEventListener('dragover', (event) => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
-  document.addEventListener('drop', (event) => { if (event.dataTransfer?.files.length) { event.preventDefault(); add([...event.dataTransfer.files]); } });
+  // A full-window hint while files are dragged over Orbit, including over the message box.
+  const hint = document.createElement('div'); hint.textContent = 'Drop photos or files to attach';
+  hint.style.cssText = 'position:fixed;inset:10px;z-index:20;display:none;place-items:center;border:2px dashed var(--accent);border-radius:16px;background:color-mix(in srgb,var(--panel) 88%,transparent);font-size:16px;font-weight:600;pointer-events:none';
+  document.body.append(hint);
+  const hasFiles = (event) => Boolean(event.dataTransfer?.types.includes('Files'));
+  let hideTimer;
+  const hide = () => { clearTimeout(hideTimer); hint.style.display = 'none'; };
+  // dragover repeats while the pointer is inside, so a short timeout detects leaving.
+  document.addEventListener('dragover', (event) => { if (!hasFiles(event)) return; event.preventDefault(); hint.style.display = 'grid'; clearTimeout(hideTimer); hideTimer = setTimeout(hide, 200); });
+  document.addEventListener('drop', (event) => { hide(); if (event.dataTransfer?.files.length) { event.preventDefault(); add([...event.dataTransfer.files]); } });
 
   return {
     add,
