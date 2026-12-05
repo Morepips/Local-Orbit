@@ -138,7 +138,25 @@
       <div class="pane hide" id="pane-profile"><div class="section-heading"><h3>Profile</h3><p>Make Orbit feel like yours.</p></div><div class="setting"><div class="settingtop"><div><b>Profile photo</b><p>Choose an image, then drag and zoom it into a circle. It stays on this computer.</p></div><div class="avatar" id="profileAvatar" style="width:56px;height:56px;font-size:18px">U</div></div><label class="fieldlabel" for="profilePhoto">Choose a photo to crop</label><input class="textinput" type="file" accept="image/*" id="profilePhoto"><button class="subtle" id="profilePhotoRemove">Remove photo</button></div><div class="setting"><div class="settingtop"><div><b>What should Orbit call you?</b><p>Only this nickname is sent to your local model so it can greet you by name.</p></div><input class="select" id="profileCall" maxlength="30" placeholder="Nickname" style="width:220px"></div></div></div>
       <div class="pane hide" id="pane-providers">
         <div class="section-heading"><h3>Local AI</h3><p>Connect a local server, select a model, and tune its replies.</p></div>
-        <div class="setting"><b>Connection</b><p>Use Ollama, LM Studio, llama.cpp, or another local OpenAI-compatible server.</p><label class="fieldlabel" for="localApiPreset">Local API preset</label><select class="select model-select" id="localApiPreset"><option value="">Choose a preset or enter a custom endpoint</option><option value="ollama">Ollama</option><option value="lm-studio">LM Studio</option><option value="llama-cpp">llama.cpp</option></select><label class="fieldlabel" for="endpoint">Server endpoint</label><input class="textinput" id="endpoint" value="" placeholder="http://localhost:1234/v1" autocomplete="off" spellcheck="false" aria-label="Endpoint URL"><label class="fieldlabel" for="model">Active model</label><select class="select model-select" id="model" aria-label="Choose a model"></select><div class="settings-actions"><button class="actionbtn compact" data-action="connect">Connect and list models</button><button class="subtle" data-action="detect-servers">Detect local servers</button></div><p class="notice" id="detectResult"></p><p class="notice">Only HTTP loopback endpoints are accepted. Prompts are sent to the endpoint shown here.</p></div>
+        <div class="setting">
+          <b>Connection</b><p>Use a preset or enter the address of a local OpenAI-compatible server.</p>
+          <label class="fieldlabel" for="localApiPreset">Local API preset</label>
+          <select class="select model-select" id="localApiPreset">
+            <option value="">Choose a preset or enter a custom endpoint</option>
+            <option value="local-gateway">Local gateway</option>
+            <option value="polystrata">PolyStrata</option>
+            <option value="ollama">Ollama</option>
+            <option value="lm-studio">LM Studio</option>
+            <option value="llama-cpp">llama.cpp</option>
+          </select>
+          <label class="fieldlabel" for="endpoint">Server endpoint</label>
+          <input class="textinput" id="endpoint" value="" placeholder="http://localhost:1234/v1" autocomplete="off" spellcheck="false" aria-label="Endpoint URL">
+          <label class="fieldlabel" for="model">Active model</label>
+          <select class="select model-select" id="model" aria-label="Choose a model"></select>
+          <div class="settings-actions"><button class="actionbtn compact" data-action="connect">Connect and list models</button><button class="subtle" data-action="detect-servers">Detect local servers</button></div>
+          <p class="notice" id="detectResult"></p>
+          <p class="notice">Only HTTP loopback endpoints are accepted. Prompts are sent to the endpoint shown here.</p>
+        </div>
         <div class="setting"><b>Reply style</b><p>Leave these on “Model default” unless you want to adjust the replies.</p>
           <div class="controlrow"><label for="temperature">Creativity</label><output id="temperatureValue">Model default</output></div><p class="fieldhint">Lower is more focused; higher is more varied.</p><input class="range full" id="temperature" type="range" min="0" max="2" step="0.05" value="1" data-model-default="1" aria-label="Creativity">
           <div class="controlrow"><label for="topP">Word variety</label><output id="topPValue">Model default</output></div><p class="fieldhint">Change how varied replies sound. Leave the default if you’re unsure.</p><input class="range full" id="topP" type="range" min="0.05" max="1" step="0.05" value="1" data-model-default="1" aria-label="Word variety">
