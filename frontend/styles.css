@@ -578,3 +578,6 @@ body[data-theme="paper"][data-color-scheme="light"] {
 /* Keep the title on one line when the window is narrow. */
 .app>.topbar .crumb{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .titlebar-nav,.app-menubar,.window-controls{flex:0 0 auto}
+
+/* The sidebar hides at 900px, so the chat has to move into the second column there too. */
+@media(max-width:900px){.app>.main,.app.sidebar-collapsed>.main{grid-column:2}.app.sidebar-collapsed{grid-template-columns:56px minmax(0,1fr)}}
