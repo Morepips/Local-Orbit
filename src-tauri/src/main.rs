@@ -1922,7 +1922,7 @@ fn relay_blocked_word(block: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn copy_last_code_block(title_filter: &str) -> Option<String> {
+fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load(std::sync::atomic::Ordering::SeqCst) { return None; }
     use std::os::windows::process::CommandExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_TRY: AtomicU64 = AtomicU64::new(0);
@@ -1975,7 +1975,7 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
     state.require_running_turn()?;
     let deadline = Instant::now() + Duration::from_secs(wait_secs.clamp(5, 240));
     let block = loop {
-        require_computer_control(state)?;
+        require_computer_control(state)?; let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); CLIP_OK.store(full || *CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your clipboard to read code blocks? Your text clipboard is restored afterwards.")), std::sync::atomic::Ordering::SeqCst);
         let (_, text) = window_page_text(title_filter)?;
         if let Some(banner) = text.lines().map(str::trim).find(|l| {
             let pct: String = l.trim_start_matches("Over ").chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -4038,3 +4038,8 @@ fn relay_user_allows(block: &str) -> bool {
         .status()
         .is_ok_and(|s| s.success())
 }
+
+#[cfg(windows)]
+static CLIP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static CLIP_ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
