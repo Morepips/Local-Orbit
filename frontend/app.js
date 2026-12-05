@@ -159,6 +159,7 @@ let workspaceFollowBottom = true;
 let workspaceScrollFrame = 0;
 const starterSkills = [
   { name: 'Desktop recovery', instructions: 'Read controls in the target window with inspect_desktop. Activate named controls directly when their identity is clear. Use one fresh screenshot when a control is visible but unavailable through accessibility, and click directly from that capture. Use native screen tools for desktop images. Verify the requested result once, then stop.', active: true },
+  { name: 'Clipboard command runner', instructions: 'When the user asks you to run the command from their clipboard, run Get-Clipboard in PowerShell to read the exact text. Never read commands from screenshots. Say in one sentence what the command does. Run it only if it reads and prints; if it would delete, change, install, download or send anything, ask first. When it finishes, copy the output with Set-Clipboard and stop. Do not click, paste or send anything in other windows.', active: true },
   { name: 'Focused task completion', instructions: 'Understand the requested outcome, then do the smallest useful sequence that completes it. Prefer direct action over unnecessary exploration. Verify once with the cheapest reliable signal and stop when done.', active: true },
   { name: 'Careful file edits', instructions: 'Before changing files, inspect the relevant existing content and follow the project conventions. Make the smallest complete change, preserve unrelated work, and report the files changed and how the result was checked.', active: true },
 ];
@@ -1832,7 +1833,7 @@ const midTurnPrefix = "The user sent this while you were working. Finish the cur
       const metrics = document.createElement('div');
       const full = turnStatsLabel(seconds); metrics.textContent = full.split(' \u00b7 ').slice(0, 2).join(' \u00b7 '); meta.title = full;
       meta.append(summary, metrics);
-      (placeholder.querySelector('.msg-actions') || placeholder).append(meta);
+      const statsHost = [...document.querySelectorAll('#messages .msg.assistant')].pop() || placeholder; (statsHost.querySelector('.msg-actions') || statsHost).append(meta);
     }
     if (generation === conversationGeneration) $('activityStatus').textContent = 'Reply received from ' + selectedModel;
   } catch (error) {
