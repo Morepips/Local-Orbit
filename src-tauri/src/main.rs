@@ -1922,13 +1922,67 @@ fn relay_blocked_word(block: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
+fn copy_last_code_block(title_filter: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_TRY: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    if now < LAST_TRY.load(Ordering::Relaxed) + 6 {
+        return None;
+    }
+    LAST_TRY.store(now, Ordering::Relaxed);
+    let out = std::env::temp_dir().join("orbit-copy.txt");
+    let _ = std::fs::write(&out, "");
+    let script = r#"Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; $old=Get-Clipboard -Raw; $w=[Windows.Automation.AutomationElement]::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq 'TITLE' } | Select-Object -First 1; if(-not $w){exit}; $b=@($w.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq 'Copy to clipboard' }); if(-not $b.Count){exit}; $b[-1].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 500; $new=Get-Clipboard -Raw; if($old){ Set-Clipboard -Value $old }; [IO.File]::WriteAllText('OUTFILE',$new)"#
+        .replace("TITLE", &title_filter.replace('\'', ""))
+        .replace("OUTFILE", &out.to_string_lossy());
+    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).creation_flags(0x0800_0000).status();
+    let text = std::fs::read_to_string(&out).ok()?;
+    let block = text.lines().filter(|l| !matches!(l.trim(), "ORBIT-RUN" | "ORBIT-END" | "ORBIT_RUN" | "ORBIT_END")).collect::<Vec<_>>().join("\n").trim().to_string();
+    if block.is_empty() { None } else { Some(block) }
+}
+
+#[cfg(windows)]
 fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, state: &AgentState) -> Result<String, String> {
+    let mut rounds = 0u32;
+    let mut quiet = 0u32;
+    let mut last = String::new();
+    loop {
+        state.require_running_turn()?;
+        let out = relay_round_once(title_filter, control_name, wait_secs, state)?;
+        if out.starts_with("USAGE LIMIT") || out.contains("ORBIT_DONE") {
+            return Ok(out);
+        }
+        if out.starts_with("No new") {
+            quiet += 1;
+            if quiet >= 10 {
+                return Ok(format!("Relay finished after {rounds} rounds with nothing new for a while. Stop now and report in one sentence. Last result: {last}"));
+            }
+        } else {
+            quiet = 0;
+            rounds += 1;
+            last = out;
+            if rounds >= 40 {
+                return Ok(format!("Relay stopped at {rounds} rounds. Stop now and report in one sentence. Last result: {last}"));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, state: &AgentState) -> Result<String, String> {
     static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     state.require_running_turn()?;
     let deadline = Instant::now() + Duration::from_secs(wait_secs.clamp(5, 240));
     let block = loop {
         require_computer_control(state)?;
         let (_, text) = window_page_text(title_filter)?;
+        if let Some(banner) = text.lines().map(str::trim).find(|l| {
+            let pct: String = l.trim_start_matches("Over ").chars().take_while(|c| c.is_ascii_digit()).collect();
+            l.contains("% of your") && l.contains("limit") && l.contains("Resets") && pct.parse::<u32>().map_or(false, |n| n >= 90)
+        }) {
+            return Ok(format!("USAGE LIMIT: the other window says \"{banner}\". Stop the relay now and run nothing else. In one sentence tell the user the limit and the reset time, and say a handoff summary is needed."));
+        }
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         let last_end = lines.iter().rposition(|line| *line == "ORBIT-END");
         let last_done = lines.iter().rposition(|line| *line == "ORBIT-DONE");
@@ -1937,12 +1991,12 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, state: &A
                 return Ok("The other window said ORBIT-DONE. The relay is finished; stop here.".into());
             }
         }
-        if let Some(newest) = relay_blocks(&text).pop() {
+        if let Some(newest) = relay_blocks(&text).pop().or_else(|| copy_last_code_block(title_filter)) {
             let seen = LAST
                 .lock()
                 .map(|last| last.as_deref() == Some(newest.as_str()))
                 .unwrap_or(false);
-            if !seen {
+            let seen = seen || std::fs::read_to_string(std::env::temp_dir().join("orbit-last.txt")).map(|s| s == newest).unwrap_or(false); if !seen {
                 break newest;
             }
         }
@@ -1951,7 +2005,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, state: &A
         }
         std::thread::sleep(Duration::from_millis(1500));
     };
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone());
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block);
 
     let message = if let Some(word) = relay_blocked_word(&block) {
         format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")

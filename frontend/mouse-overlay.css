@@ -94,3 +94,4 @@ kbd {
 
 body::before{content:"";position:fixed;inset:0;border:5px solid var(--accent);border-radius:6px;box-shadow:inset 0 0 60px color-mix(in srgb,var(--accent) 45%,transparent);pointer-events:none;animation:orbit-glow 1.8s ease-in-out infinite}@keyframes orbit-glow{50%{opacity:.35}}.activity{font-size:15px;padding:10px 14px;border:2px solid var(--accent)}.activity-mark{width:24px;height:24px}
 body::before{border-radius:0}
+
