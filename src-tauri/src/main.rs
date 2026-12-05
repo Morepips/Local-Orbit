@@ -218,6 +218,43 @@ fn overlay_windows(app: &AppHandle) -> Vec<tauri::WebviewWindow> {
 }
 
 #[tauri::command]
+fn read_image_data_url(path: String) -> Result<String, String> {
+    let p = std::path::PathBuf::from(path.trim());
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return Err("Only png, jpg, gif and webp images can be shown.".into()),
+    };
+    if !p.is_absolute() {
+        return Err("Use the full path of the image.".into());
+    }
+    let meta = std::fs::metadata(&p).map_err(|e| format!("Could not read the image: {e}"))?;
+    if !meta.is_file() || meta.len() > 5 * 1024 * 1024 {
+        return Err("The image must be a file up to 5 MB.".into());
+    }
+    let bytes = std::fs::read(&p).map_err(|e| format!("Could not read the image: {e}"))?;
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 32);
+    out.push_str("data:");
+    out.push_str(mime);
+    out.push_str(";base64,");
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
 fn cancel_agent_turn(app: AppHandle, state: State<'_, AgentState>, turn_id: u64) -> Result<(), String> {
     state.cancelled_turn.send_if_modified(|stopped| {
         if *stopped >= turn_id {
@@ -3682,6 +3719,7 @@ pub fn run() {
         .manage(MouseOverlayState::default())
         .invoke_handler(tauri::generate_handler![
             app_build_info,
+            read_image_data_url,
             check_for_update,
             install_update,
             new_main_window,
