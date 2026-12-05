@@ -581,3 +581,9 @@ body[data-theme="paper"][data-color-scheme="light"] {
 
 /* The sidebar hides at 900px, so the chat has to move into the second column there too. */
 @media(max-width:900px){.app>.main,.app.sidebar-collapsed>.main{grid-column:2}.app.sidebar-collapsed{grid-template-columns:56px minmax(0,1fr)}}
+
+/* Use the free space on wide windows. */
+.messages{width:min(100%,max(1040px,76%),1600px)}
+.composerwrap{width:min(calc(100% - 28px),max(1040px,76%),1600px)}
+.composer,.composerhint{width:100%}
+@media(min-width:641px){#messages>.msg.assistant .bubble{max-width:100%}#messages>.msg.user .bubble{max-width:min(80%,1100px)}}
