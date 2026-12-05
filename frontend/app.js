@@ -389,14 +389,23 @@ function pauseForUncertainDesktopAction(placeholder, error) {
   $('activityStatus').classList.remove('working'); $('activityStatus').textContent = 'Paused · check desktop';
   addActivity(note); messages.push({ role: 'assistant', content: note }); saveCurrentChat();
 }
-async function runDirectChat(placeholder, generation) {
+async function runDirectChat(placeholder, generation, media = []) {
   const plainMessages = messages.filter((item) => ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' && !item.tool_calls).slice(-8);
   const system = 'You are Orbit, a helpful local assistant. Answer the user’s question directly and clearly. Ask only for information you need. Do not claim to have taken an action.';
   const requestMessages = [
     { role: 'system', content: system + ' ' + statisticsGuidance + ' Answer general questions from your own knowledge. For an undated ranking, give a reasonable illustrative ranking and state the assumptions instead of asking to use tools.' },
     ...plainMessages.map(({ role, content }) => ({ role, content })),
   ];
-  const reply = await invoke('send_chat', { endpoint, model: selectedModel, messages: requestMessages, generation: currentGenerationPayload(), turnId: generation });
+  let reply;
+  if (media.length) {
+    // send_chat takes text only. agent_chat accepts image parts; '*' turns every tool off.
+    const last = requestMessages[requestMessages.length - 1];
+    const text = last.content + window.orbitAttachments.text(media);
+    const images = window.orbitAttachments.parts(media);
+    requestMessages[requestMessages.length - 1] = { role: 'user', content: images.length ? [{ type: 'text', text }, ...images] : text };
+    try { reply = await invoke('agent_chat', { endpoint, model: selectedModel, messages: requestMessages, generation: currentGenerationPayload(), turnId: generation, excludedTools: ['*'] }); }
+    catch (error) { throw new Error((images.length ? 'The model may not accept images. Pick a vision model and attach again. ' : 'The attachment could not be sent. ') + String(error).replace(/^Agent mode needs[^(]*/, '')); }
+  } else reply = await invoke('send_chat', { endpoint, model: selectedModel, messages: requestMessages, generation: currentGenerationPayload(), turnId: generation });
   if (generation !== conversationGeneration) return;
   recordTurnStats(reply.stats, reply.content);
   const content = reply.content || 'The model returned no final message.';
@@ -526,7 +535,7 @@ function persistHistory() {
 function saveCurrentChat() {
   if (incognitoChat || !saveHistory || !currentChatId || !messages.some((item) => item.role === 'user')) return;
   const firstUserMessage = messages.find((item) => item.role === 'user')?.content;
-  const title = (typeof firstUserMessage === 'string' ? firstUserMessage : 'New conversation').replace(/\s+/g, ' ').trim().slice(0, 52) || 'New conversation';
+  const title = (typeof firstUserMessage === 'string' ? firstUserMessage.split('\n[Attached:')[0] : 'New conversation').replace(/\s+/g, ' ').trim().slice(0, 52) || 'New conversation';
   const publicWebCallIds = new Set(messages.flatMap((item) =>
     (item.tool_calls || []).filter((call) => ['search_web', 'read_public_page'].includes(call.function?.name)).map((call) => call.id)));
   const safeMessages = JSON.parse(JSON.stringify(messages)).map((item) => {
@@ -1756,6 +1765,7 @@ function renderAssistantMarkdown(bubble, source) {
   const messageHeader = bubble.closest('.msg')?.querySelector('.who');
   messageHeader?.querySelectorAll(':scope > .copy-button').forEach((button) => button.remove());
   addCopyButton(messageHeader || bubble, rawText, 'Copy Orbit response');
+  window.orbitSpeak?.(messageHeader || bubble, rawText);
 }
 function setAssistantText(bubble, text) { renderAssistantMarkdown(bubble, text); }
 function addMsg(role, text) {
@@ -1772,15 +1782,18 @@ function addMsg(role, text) {
   scheduleWorkspaceBottomScroll(true); return wrapper;
 }
 const midTurnPrefix = "The user sent this while you were working. Finish the current task first, then answer this too: "; let nextSendShown = false; const queuedMessages = []; function queueMessage() { const input = $("prompt"); const text = input.value.trim(); if (!text) return; queuedMessages.push({ text, gen: conversationGeneration }); addMsg("user", text); if (activeAssistantPlaceholder) $("messages").append(activeAssistantPlaceholder); input.value = ""; input.style.height = "auto"; } async function sendMessage() {
-  const input = $('prompt'); const content = input.value.trim(); if (!content || busy) return;
+  const input = $('prompt'); const typed = input.value.trim(); const attached = window.orbitAttachments; const hasMedia = !nextSendShown && Boolean(attached?.count()); if ((!typed && !hasMedia) || busy) return;
+  if (!nextSendShown && attached?.busy()) { toast('Still reading the attachment'); return; }
+  const content = typed || 'Describe what is attached.';
   const literalCommand = /^\/run\s+([\s\S]+)$/i.exec(content)?.[1];
-  const directWeather = !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
+  const directWeather = !hasMedia && !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
   if (((!selectedModel || !isLocalEndpoint(endpoint)) && !literalCommand && !directWeather) || !invoke) { openSettings('providers'); toast('Connect a model first'); return; }
   compactPriorAgentTrace();
   const previousRequest = messages.findLast((item) => item.role === 'user')?.content || '';
-  const useAgentTools = shouldUseAgentTools(content, previousRequest);
+  const useAgentTools = !hasMedia && shouldUseAgentTools(content, previousRequest);
   if (!currentChatId && !incognitoChat) currentChatId = createId();
-  messages.push({ role: 'user', content }); if (nextSendShown) nextSendShown = false; else addMsg('user', content); input.value = ''; input.style.height = 'auto';
+  const media = hasMedia && !literalCommand ? attached.take() : [];
+  messages.push({ role: 'user', content: media.length ? content + '\n' + attached.label(media) : content }); if (nextSendShown) nextSendShown = false; else { const shown = addMsg('user', content); if (media.length) attached.show(shown.querySelector('.bubble'), media); } input.value = ''; input.style.height = 'auto';
   saveCurrentChat();
   if (activePage !== 'chat') navigate('chat'); else navigate('chat');
   busy = true; renderHistory(); $('activityStatus').textContent = 'Starting ' + selectedModel + ' if idle…'; $('activityStatus').classList.add('working'); $('composerWrap').classList.add('is-working');
@@ -1806,7 +1819,7 @@ const midTurnPrefix = "The user sent this while you were working. Finish the cur
       return;
     }
     if (useAgentTools) await runAgent(placeholder, generation, previousRequest);
-    else await runDirectChat(placeholder, generation);
+    else await runDirectChat(placeholder, generation, media);
     if (generation === conversationGeneration) {
       const seconds = Math.max(0, (performance.now() - turnStartedAt) / 1000);
       const meta = document.createElement('details');
