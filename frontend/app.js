@@ -164,7 +164,7 @@ let workspaceScrollFrame = 0;
 const starterSkills = [
   { name: 'Desktop recovery', instructions: 'Read controls in the target window with inspect_desktop. Activate named controls directly when their identity is clear. Use one fresh screenshot when a control is visible but unavailable through accessibility, and click directly from that capture. Use native screen tools for desktop images. Verify the requested result once, then stop.', active: true },
   { name: 'Clipboard command runner', instructions: 'When the user asks you to run the command from their clipboard, run Get-Clipboard in PowerShell to read the exact text. Never read commands from screenshots. Say in one sentence what the command does. Run it only if it reads and prints; if it would delete, change, install, download or send anything, ask first. When it finishes, copy the output with Set-Clipboard and stop. Do not click, paste or send anything in other windows.', active: true },
-  { name: 'Chat relay', instructions: 'When the user says relay the chat, call relay_round with the window title of the other chat, for example Claude. Each call waits for the newest ORBIT-RUN block in that window, runs it exactly as written and sends the result back. After each call say one short line, then call relay_round again. Stop when it says ORBIT-DONE, when no new block arrives twice in a row, or after 10 rounds. Never write your own scripts, key presses or clicks for this.', active: true },
+  { name: 'Chat relay', instructions: 'When the user asks to relay, continue or finish a task with another chat or agent such as Claude or Codex, call relay_round once with that window title, for example Claude. It keeps going by itself: it reads the newest command from that window, runs it, sends the result back and waits for the next one, until it says it finished, hit a usage limit, or the user presses Esc. Do not call it again unless it says it stopped early and the user wants more. Never write your own scripts, key presses or clicks for this.', active: true },
   { name: 'Focused task completion', instructions: 'Understand the requested outcome, then do the smallest useful sequence that completes it. Prefer direct action over unnecessary exploration. Verify once with the cheapest reliable signal and stop when done.', active: true },
   { name: 'Careful file edits', instructions: 'Before changing files, inspect the relevant existing content and follow the project conventions. Make the smallest complete change, preserve unrelated work, and report the files changed and how the result was checked.', active: true },
 ];
@@ -1786,13 +1786,21 @@ function renderAssistantMarkdown(bubble, source) {
   addCopyButton(actions, rawText, 'Copy Orbit response');
   window.orbitSpeak?.(actions, rawText); if (actions !== bubble) { const rb = document.createElement("button"); rb.type = "button"; rb.className = "copy-button retry-button"; rb.title = "Retry"; rb.setAttribute("aria-label", "Retry this reply"); rb.innerHTML = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.8-4.3"/><path d="M16 3.5V6h-2.5"/></svg>'; rb.addEventListener("click", () => { if (busy) { toast("Wait for the current reply to finish"); return; } let i = messages.length - 1; while (i > 0 && messages[i].role !== "user") i -= 1; const raw = i > 0 && typeof messages[i].content === "string" ? messages[i].content.replace(midTurnPrefix, "") : ""; if (!raw) return; if (raw.includes("\n[Attached:")) { toast("Attach the file again to retry"); return; } toast("Retrying"); toast("Retrying"); toast("Retrying"); messages.length = i; const users = [...document.querySelectorAll("#messages .msg.user")]; const lastUser = users[users.length - 1]; while (lastUser && lastUser.nextSibling) lastUser.nextSibling.remove(); nextSendShown = true; $("prompt").value = raw; Promise.resolve().then(() => sendMessage()).catch((e) => toast("Retry failed: " + String(e))); setTimeout(() => { if (!busy) toast("Retry did not send (blocked or error)"); }, 300); }); actions.append(rb); }
 }
-function setAssistantText(bubble, text) { renderAssistantMarkdown(bubble, text); }
+function fitBubble(bubble) {
+  if (!bubble || !bubble.parentElement || bubble.classList.contains('thinking-indicator')) return;
+  const wrap = bubble.parentElement; let btn = wrap.querySelector('.bubble-toggle'); const open = bubble.classList.contains('expanded');
+  if (bubble.scrollHeight <= 300) { bubble.classList.remove('clamped'); if (btn) btn.remove(); return; }
+  if (!btn) { btn = document.createElement('button'); btn.className = 'bubble-toggle'; btn.type = 'button'; btn.addEventListener('click', () => { const ex = bubble.classList.toggle('expanded'); bubble.classList.toggle('clamped', !ex); btn.textContent = ex ? 'Show less' : 'Show more'; }); wrap.append(btn); }
+  bubble.classList.toggle('clamped', !open); btn.textContent = open ? 'Show less' : 'Show more';
+}
+function queueFit(bubble) { clearTimeout(bubble._fitTimer); bubble._fitTimer = setTimeout(() => fitBubble(bubble), 700); }
+function setAssistantText(bubble, text) { renderAssistantMarkdown(bubble, text); queueFit(bubble); }
 function addMsg(role, text) {
   const thinking = role === 'assistant' && text === 'Thinking…';
   const wrapper = document.createElement('div'); wrapper.className = 'msg ' + role + (thinking ? ' thinking' : '');
   const label = document.createElement('div'); label.className = 'who'; label.textContent = role === 'user' ? 'You' : 'Orbit';
   const bubble = document.createElement('div'); bubble.className = 'bubble';
-  wrapper.append(label, bubble); $('messages').append(wrapper);
+  wrapper.append(label, bubble); $('messages').append(wrapper); queueFit(bubble);
   if (thinking) {
     bubble.className += ' thinking-indicator'; bubble.setAttribute('role', 'status'); bubble.setAttribute('aria-label', 'Orbit is thinking');
     const shimmer = document.createElement('span'); shimmer.className = 'orbit-shimmer'; shimmer.textContent = 'Thinking…'; bubble.append(shimmer);
