@@ -2006,7 +2006,7 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
     };
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
 
-    let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); let message = if let Some(word) = (if full { None } else { relay_blocked_word(&block).or_else(|| (!relay_read_only(&block)).then(|| "a command that is not read-only (Full access runs it)".to_string())) }) {
+    let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); state.require_running_turn()?; let message = if let Some(word) = (if full { None } else { if relay_read_only(&block) || relay_user_allows(&block) { None } else { Some("a command the user did not allow, or one too long to show".to_string()) } }) {
         format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")
     } else {
         let output = match shell_tool::run(&block, 90, false) {
@@ -4022,4 +4022,19 @@ mod relay_read_only_tests {
             assert!(!super::relay_read_only(bad), "{bad}");
         }
     }
+}
+
+#[cfg(windows)]
+fn relay_user_allows(block: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    if block.chars().count() > 1500 || block.lines().count() > 25 {
+        return false;
+    }
+    let script = r"Add-Type -AssemblyName System.Windows.Forms; if ([System.Windows.Forms.MessageBox]::Show($env:RELAY_TEXT,'Allow this relay command?','YesNo','Warning','Button2','DefaultDesktopOnly') -eq 'Yes') { exit 0 } else { exit 1 }";
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .env("RELAY_TEXT", block)
+        .creation_flags(0x0800_0000)
+        .status()
+        .is_ok_and(|s| s.success())
 }
