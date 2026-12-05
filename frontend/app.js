@@ -827,6 +827,7 @@ function createToolGroup(calls) {
   return { group, summary, items, calls, commandsOnly };
 }
 function appendToolGroupCalls(toolGroup, calls) {
+  toolGroup.group.classList.remove('hide');
   toolGroup.calls.push(...calls);
   toolGroup.commandsOnly = toolGroup.calls.every((call) => isShellTool(call.function.name));
   toolGroup.summary.textContent = toolGroup.commandsOnly ? 'Running commands…' : 'Using tools…';
@@ -1436,6 +1437,8 @@ async function runAgent(placeholder, generation, previousRequest = '') {
     const usedBrowser = toolGroup.calls.some((call) => ['open_spotify', 'open_youtube'].includes(call.function.name));
     const failedCard = toolGroup.items.querySelector('.tool-activity.failed');
     const denied = toolStates.includes('Denied');
+    // A round whose calls were all refused has no cards; do not leave it reading "Using tools".
+    toolGroup.group.classList.toggle('hide', !toolStates.length);
     toolGroup.summary.textContent = allCompleted
       ? usedBrowser && commandCount ? `Used the browser, ran ${commandCount === 1 ? 'a command' : 'commands'}`
         : usedBrowser ? 'Used the browser'
