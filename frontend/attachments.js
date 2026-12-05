@@ -7,7 +7,7 @@ window.orbitAttachments = (() => {
   const input = document.getElementById('prompt');
   const tray = document.createElement('div'); tray.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px';
   const picker = document.createElement('input'); picker.type = 'file'; picker.accept = 'image/*,video/*,text/*,' + TEXT.source.slice(3, -2).replace('ya?ml', 'yaml|yml').split('|').map((ext) => '.' + ext).join(','); picker.multiple = true; picker.hidden = true;
-  const button = document.createElement('button'); button.type = 'button'; button.className = 'toolbtn'; button.textContent = '＋'; button.title = 'Add files and more'; button.setAttribute('aria-label', button.title);
+  const button = document.createElement('button'); button.type = 'button'; button.className = 'access-mode'; button.innerHTML = '<span class="plus">＋</span>'; button.title = 'Add files and more'; button.setAttribute('aria-label', button.title);
   const menu = document.createElement('div'); menu.setAttribute('role', 'menu');
   menu.style.cssText = 'position:absolute;bottom:100%;left:0;margin-bottom:6px;display:none;flex-direction:column;min-width:230px;padding:6px;border:1px solid var(--line);border-radius:12px;background:var(--panel);box-shadow:0 14px 40px #0006;z-index:6';
   const open = (show) => { menu.style.display = show ? 'flex' : 'none'; button.setAttribute('aria-expanded', String(show)); };
@@ -15,14 +15,14 @@ window.orbitAttachments = (() => {
   entry('Upload files    Ctrl+U', () => picker.click());
   entry('Security check this PC', () => { input.value = document.querySelector('[data-prompt^="Run a read-only security"]').dataset.prompt; input.focus(); input.dispatchEvent(new Event('input', { bubbles: true })); });
   button.setAttribute('aria-haspopup', 'menu');
-  button.addEventListener('click', () => open(menu.style.display === 'none'));
-  document.addEventListener('click', (event) => { if (event.target !== button && !menu.contains(event.target)) open(false); });
+  button.addEventListener('click', () => { if (typeof closeAccessMenu === 'function') closeAccessMenu(); open(menu.style.display === 'none'); });
+  document.addEventListener('click', (event) => { if (!button.contains(event.target) && !menu.contains(event.target)) open(false); });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') open(false);
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'u') { event.preventDefault(); picker.click(); }
   });
   picker.addEventListener('change', () => { add([...picker.files]); picker.value = ''; });
-  const area = input.closest('.composearea'); area.style.position = 'relative'; area.prepend(button, picker, menu);
+  document.querySelector('.access-control').prepend(button, picker, menu);
   input.closest('.composer').prepend(tray);
 
   const note = (text) => (typeof toast === 'function' ? toast(text) : console.warn(text));
