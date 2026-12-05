@@ -1981,7 +1981,7 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
             let pct: String = l.trim_start_matches("Over ").chars().take_while(|c| c.is_ascii_digit()).collect();
             l.contains("% of your") && l.contains("limit") && l.contains("Resets") && pct.parse::<u32>().map_or(false, |n| n >= 90)
         }) {
-            return Ok(format!("USAGE LIMIT: the other window says \"{banner}\". Stop the relay now and run nothing else. In one sentence tell the user the limit and the reset time, and say a handoff summary is needed."));
+            let note = save_handoff(title_filter, control_name, state)?; return Ok(note + &format!("USAGE LIMIT: the other window says \"{banner}\". Stop the relay now and run nothing else. In one sentence tell the user the limit and the reset time, and say a handoff summary is needed."));
         }
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         let last_end = lines.iter().rposition(|line| *line == "ORBIT-END");
@@ -3976,4 +3976,23 @@ fn take_resume_flag() -> bool {
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age.as_secs() < 1800);
     std::fs::remove_file(&path).is_ok() && fresh
+}
+
+#[cfg(windows)]
+fn save_handoff(title_filter: &str, control_name: &str, state: &AgentState) -> Result<String, String> {
+    let ask = "Usage is almost out. Reply with only one code block, no nested fences. First line: # HANDOFF FILE. Last line: # END HANDOFF. Between them write a short handoff: goal, current state, git state, next steps, rules.";
+    set_window_text(title_filter, control_name, ask, true, state)?;
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_secs(7));
+        state.require_running_turn()?;
+        if let Some(doc) = copy_last_code_block(title_filter) {
+            let doc = doc.trim();
+            if doc.starts_with("# HANDOFF FILE") && doc.ends_with("# END HANDOFF") {
+                let path = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("orbit-handoff.md");
+                std::fs::write(&path, doc).map_err(|e| e.to_string())?;
+                return Ok(format!("USAGE LIMIT. Handoff saved to {}. ", path.display()));
+            }
+        }
+    }
+    Ok("USAGE LIMIT. No handoff reply arrived, nothing saved. ".into())
 }
