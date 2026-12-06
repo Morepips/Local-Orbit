@@ -2384,7 +2384,7 @@ setTimeout(firstRunSetup, 1200);
 setTimeout(async () => {
   try {
     if (await invoke('take_resume_flag') && !$('prompt').value.trim()) {
-      $('prompt').value = 'Finish this task in Claude.';
+      $('prompt').value = 'Finish this task in Claude. Orbit just restarted. First read the last line of C:/dev/local-orbit/restart-result.txt. Then call set_window_text with window_title Claude and submit true, sending the text Orbit relay result: followed by that line. Then call relay_round once.';
       await sendMessage();
     }
   } catch (error) { console.error(error); }

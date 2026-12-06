@@ -1976,7 +1976,7 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
     let deadline = Instant::now() + Duration::from_secs(wait_secs.clamp(5, 240));
     let block = loop {
         require_computer_control(state)?; let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); CLIP_OK.store(full || *CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your clipboard to read code blocks? Your text clipboard is restored afterwards.")), std::sync::atomic::Ordering::SeqCst);
-        let (_, text) = window_page_text(title_filter)?;
+        if !CLIP_OK.load(std::sync::atomic::Ordering::SeqCst) { return Ok("The user said No to clipboard access, so the relay cannot read code blocks. Stop now and tell the user in one sentence.".into()); } let (_, text) = window_page_text(title_filter)?;
         if let Some(banner) = text.lines().map(str::trim).find(|l| {
             let pct: String = l.trim_start_matches("Over ").chars().take_while(|c| c.is_ascii_digit()).collect();
             l.contains("% of your") && l.contains("limit") && l.contains("Resets") && pct.parse::<u32>().map_or(false, |n| n >= 90)
