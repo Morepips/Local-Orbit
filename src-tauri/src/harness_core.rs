@@ -421,6 +421,9 @@ pub fn git_args_allowed(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+pub fn git_available() -> bool {
+    Command::new("git").arg("--version").output().is_ok()
+}
 pub fn git_run(repo: &Path, args: &[String]) -> Result<String, String> {
     git_args_allowed(args)?;
     let mut c = Command::new("git");
