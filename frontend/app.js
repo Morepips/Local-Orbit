@@ -2388,3 +2388,7 @@ setTimeout(async () => {
     }
   } catch (error) { console.error(error); }
 }, 6000);
+
+setInterval(async () => {
+  try { for (const line of await invoke('take_relay_log')) addActivity(line); } catch (error) { console.error(error); }
+}, 2000);
