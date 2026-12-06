@@ -29,3 +29,5 @@ outputs/
 *.key
 restart-result.txt
 src-tauri/gen/schemas/capabilities.json
+orbit-restart.ps1
+orbit-handoff.md
