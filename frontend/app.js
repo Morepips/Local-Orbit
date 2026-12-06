@@ -1791,7 +1791,7 @@ function fitBubble(bubble) {
   if (!bubble || !bubble.parentElement || bubble.classList.contains('thinking-indicator')) return;
   const wrap = bubble.parentElement; let btn = wrap.querySelector('.bubble-toggle'); const open = bubble.classList.contains('expanded');
   if (bubble.scrollHeight <= 300) { bubble.classList.remove('clamped'); if (btn) btn.remove(); return; }
-  if (!btn) { btn = document.createElement('button'); btn.className = 'bubble-toggle'; btn.type = 'button'; btn.addEventListener('click', () => { const ex = bubble.classList.toggle('expanded'); bubble.classList.toggle('clamped', !ex); btn.textContent = ex ? 'Show less' : 'Show more'; }); wrap.append(btn); }
+  if (!btn) { btn = document.createElement('button'); btn.className = 'bubble-toggle'; btn.type = 'button'; btn.addEventListener('click', () => { const ex = bubble.classList.toggle('expanded'); bubble.classList.toggle('clamped', !ex); btn.textContent = ex ? 'Show less' : 'Show more'; }); bubble.after(btn); }
   bubble.classList.toggle('clamped', !open); btn.textContent = open ? 'Show less' : 'Show more';
 }
 function queueFit(bubble) { clearTimeout(bubble._fitTimer); bubble._fitTimer = setTimeout(() => fitBubble(bubble), 700); }
@@ -2059,7 +2059,7 @@ document.addEventListener('click', (event) => {
 });
 document.addEventListener('input', (event) => {
   const el = event.target;
-  if (el.id === 'settingsSearch') searchSettings(el.value);
+  if (el.id === 'settingsSearch') searchSettings(el.value); if (el.id === 'bubbleColor') { prefs.bubble = el.value; applyPrefs(); } if (el.id === 'assistantBubbleColor') { prefs.assistantBubble = el.value; applyPrefs(); }
   if (el.id === 'prompt') { el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 160) + 'px'; }
   if (el.id === 'textSize') { prefs.textSize = Number(el.value); $('textSizeValue').value = el.value + ' px'; document.documentElement.style.setProperty('--font-size', el.value + 'px'); persistPrefs(); }
   if (el.id === 'zoom') { prefs.zoom = Number(el.value); $('zoomValue').value = el.value + '%'; document.documentElement.style.setProperty('--app-zoom', String(prefs.zoom / 100)); persistPrefs(); }
