@@ -821,7 +821,7 @@ function toolTitle(call) {
   else if (name === 'read_public_page') detail = args.url || ''; else if (name === 'get_weather') detail = args.place || '';
   else if (name === 'hotkey') detail = Array.isArray(args.keys) ? args.keys.join(' + ') : '';
   else if (name === 'click_ui_element') detail = `Control: ${args.name || ''}${args.control_type ? `\nType: ${args.control_type}` : ''}${args.match_index !== undefined ? `\nMatch: ${args.match_index}` : ''}${args.window_title ? `\nWindow: ${args.window_title}` : ''}`;
-  else detail = args.path || '.';
+  else detail = args.path || (name + '\n' + (call.function.arguments || '(no arguments)'));
   const warning = isShellTool(name)
     ? 'Runs as your Windows account. The command can access other files and the network. Inspect the exact command.'
     : name === 'edit_file' ? 'This changes the file shown above. Review both pieces of text before allowing.'
