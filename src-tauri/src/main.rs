@@ -2014,14 +2014,14 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
             Err(text) => text,
         };
         let lines: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
-        let keep = lines.len().saturating_sub(15);
+        let keep = lines.len().saturating_sub(120);
         let mut tail = lines[keep..]
             .iter()
-            .map(|line| line.chars().take(180).collect::<String>())
+            .map(|line| line.chars().take(400).collect::<String>())
             .collect::<Vec<_>>()
             .join(" | ");
-        if tail.chars().count() > 1100 {
-            tail = tail.chars().take(1100).collect();
+        if tail.chars().count() > 6000 {
+            tail = tail.chars().take(6000).collect();
         }
         format!("Orbit relay result: {tail}")
     }
