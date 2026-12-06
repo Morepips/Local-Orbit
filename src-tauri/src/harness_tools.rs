@@ -12,7 +12,7 @@ static JOBS: OnceLock<Jobs> = OnceLock::new();
 
 pub const NAMES: [&str; 7] = ["memory", "glob_files", "grep_files", "plan", "background", "clipboard", "git_read"];
 
-pub fn is_harness_tool(name: &str) -> bool { NAMES.contains(&name) }
+pub fn is_harness_tool(name: &str) -> bool { NAMES.contains(&name) || crate::window_tools::is_window_tool(name) }
 
 fn data_dir(home: &Path) -> PathBuf { home.join(".local-orbit") }
 
@@ -45,7 +45,7 @@ fn folder(args: &Value, resolve: &dyn Fn(&str) -> Result<PathBuf, String>) -> Re
 
 /// Runs one harness tool. `resolve` turns a user path into an absolute one
 /// (same rules as the file tools); `home` is the user's home folder.
-pub fn run(name: &str, args: &Value, home: &Path, resolve: &dyn Fn(&str) -> Result<PathBuf, String>) -> Result<String, String> {
+fn run_core(name: &str, args: &Value, home: &Path, resolve: &dyn Fn(&str) -> Result<PathBuf, String>) -> Result<String, String> {
     match name {
         "memory" => {
             let mem = Memory { path: data_dir(home).join("memory.tsv") };
@@ -211,3 +211,5 @@ mod tests {
         assert!(call("nope", json!({}), &fresh_dir("unk")).is_err());
     }
 }
+
+pub fn run(name: &str, args: &Value, home: &Path, resolve: &dyn Fn(&str) -> Result<PathBuf, String>) -> Result<String, String> { if crate::window_tools::is_window_tool(name) { return crate::window_tools::run(name, args); } run_core(name, args, home, resolve) }
