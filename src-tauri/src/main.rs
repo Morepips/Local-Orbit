@@ -2548,7 +2548,7 @@ fn perform_hotkey(args: &Value, state: &AgentState) -> Result<String, String> {
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| format!("Could not control the keyboard: {e}"))?;
     let mut pressed = Vec::new();
-    let _own_escape = OwnEscape::hold(keys.contains(&Key::Escape));
+    if keys.is_empty() { return Err("No keys given.".into()); } let _own_escape = OwnEscape::hold(keys.contains(&Key::Escape));
     let result: Result<(), String> = (|| {
         for key in &keys[..keys.len() - 1] {
             enigo
