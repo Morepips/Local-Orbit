@@ -28,3 +28,4 @@ outputs/
 *.p12
 *.key
 restart-result.txt
+src-tauri/gen/schemas/capabilities.json
