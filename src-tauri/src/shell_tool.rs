@@ -96,7 +96,7 @@ fn wrap(command: &str, marker: &str) -> String {
          try {{ . ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))) 2>&1 \
          | Out-String -Stream | ForEach-Object {{ [Console]::Out.WriteLine($_) }} }} \
          catch {{ [Console]::Out.WriteLine($_.ToString()); $global:LASTEXITCODE = 1 }}; \
-         $orbitCode = if ($global:LASTEXITCODE) {{ $global:LASTEXITCODE }} elseif ($Error.Count) {{ 1 }} else {{ 0 }}; \
+         $orbitCode = if ($global:LASTEXITCODE) {{ $global:LASTEXITCODE }} else {{ 0 }}; \
          [Console]::Out.WriteLine('{marker}' + $orbitCode)"
     )
 }

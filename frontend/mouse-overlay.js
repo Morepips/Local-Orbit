@@ -4,8 +4,10 @@ const pointer = document.getElementById('pointer');
 const trace = document.getElementById('cursor-trace');
 let pointerAnimation;
 let traceTimer;
-function showPointer({ x, y, phase }) {
+const here = overlayApi?.webviewWindow?.getCurrentWebviewWindow?.().label;
+function showPointer({ x, y, phase, target }) {
   pointerAnimation?.cancel();
+  if (target && here && target !== here) return;
   pointer.style.left = `${x * 100}%`;
   pointer.style.top = `${y * 100}%`;
   pointer.classList.toggle('clicked', phase === 'click');
@@ -16,12 +18,13 @@ function showPointer({ x, y, phase }) {
     { opacity: 0, transform: 'translate(-50%, -50%) scale(1.25)', offset: 1 },
   ], { duration: phase === 'click' ? 2400 : 900 });
 }
-function showMotion({ x, y }) {
+function showMotion({ x, y, target }) {
+  if (target && here && target !== here) { trace.hidden = true; return; }
   trace.style.left = `${x * 100}%`;
   trace.style.top = `${y * 100}%`;
   trace.hidden = false;
   clearTimeout(traceTimer);
-  traceTimer = setTimeout(() => { trace.hidden = true; }, 150);
+  traceTimer = setTimeout(() => { trace.hidden = true; }, 600);
 }
 function renderOverlay(state) {
   if (!state || typeof state !== 'object') return;
