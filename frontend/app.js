@@ -1396,7 +1396,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       hasSuccessfulTool ||= previousToolSucceeded;
       if (previousToolSucceeded) {
         const observation = String(decision.result);
-        const readOnly = ['read_file', 'list_files', 'find_files', 'search_web', 'read_public_page', 'get_weather', 'inspect_desktop', 'list_elements', 'wait_for_window'].includes(call.function.name);
+        const readOnly = ['read_file', 'list_files', 'find_files', 'search_web', 'read_public_page', 'get_weather', 'inspect_desktop', 'list_elements', 'wait_for_window', 'glob_files', 'grep_files', 'git_read'].includes(call.function.name);
         madeProgress ||= !readOnly || (lastObservations.get(fingerprint) !== observation && !seenObservations.has(observation)); if (readOnly) seenObservations.add(observation);
         if (readOnly) lastObservations.set(fingerprint, observation);
       }
