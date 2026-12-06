@@ -2004,7 +2004,7 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
         }
         std::thread::sleep(Duration::from_millis(1500));
     };
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay read: {}", block.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
 
     let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); state.require_running_turn()?; let message = if let Some(word) = (if full { None } else { if relay_read_only(&block) || relay_user_allows(&block) { None } else { Some("a command the user did not allow, or one too long to show".to_string()) } }) {
         format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")
@@ -3770,7 +3770,7 @@ pub fn run() {
         })
         .manage(AgentState::default())
         .manage(MouseOverlayState::default())
-        .invoke_handler(tauri::generate_handler![take_resume_flag, 
+        .invoke_handler(tauri::generate_handler![take_relay_log, take_resume_flag, 
             app_build_info,
             read_image_data_url,
             check_for_update,
@@ -4043,3 +4043,10 @@ fn relay_user_allows(block: &str) -> bool {
 static CLIP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static CLIP_ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+static RELAY_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[tauri::command]
+fn take_relay_log() -> Vec<String> {
+    std::mem::take(&mut *RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()))
+}
