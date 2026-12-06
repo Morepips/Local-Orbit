@@ -798,8 +798,9 @@ function renderActivity() {
   }));
 }
 function isShellTool(name) { return name === 'run_terminal' || name === 'run_shell'; }
+function safeArgs(s) { try { return JSON.parse(s || '{}') || {}; } catch { return {}; } }
 function toolTitle(call) {
-  const args = JSON.parse(call.function.arguments || '{}');
+  const args = safeArgs(call.function.arguments);
   const name = call.function.name;
   const title = ({ search_web: 'Search the web', read_public_page: 'Read public page', get_weather: 'Get weather', wait_for_window: 'Wait for window', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', run_shell: 'Run PowerShell command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
   let detail = '';
@@ -870,7 +871,7 @@ function createToolCard(call, needsApproval, container = null) {
   const detail = document.createElement('pre'); detail.textContent = display.detail;
   if (isShellTool(call.function.name)) {
     const shell = document.createElement('div'); shell.className = 'tool-activity-shell'; shell.textContent = call.function.name === 'run_shell' ? 'Persistent PowerShell' : 'Shell';
-    const args = JSON.parse(call.function.arguments || '{}');
+    const args = safeArgs(call.function.arguments);
     const command = document.createElement('pre'); command.className = 'tool-command'; command.textContent = args.command || '';
     addCopyButton(command, args.command || '', 'Copy terminal command');
     const directory = document.createElement('div'); directory.className = 'tool-activity-directory'; directory.textContent = call.function.name === 'run_shell' ? `Timeout: ${args.timeout_secs ?? 30}s${args.reset ? ' · Reset session before running' : ''}` : `Working directory: ${String(args.working_directory || homeDirectory).replace(/^\\\\\?\\/, '')}`;
@@ -906,7 +907,7 @@ async function showDesktopStatus(action, generation, start = false) {
 }
 function desktopActionLabel(call) {
   const name = call.function.name;
-  const args = JSON.parse(call.function.arguments || '{}');
+  const args = safeArgs(call.function.arguments);
   const brief = (value) => typeof value === 'string' ? value.trim().slice(0, 48) : '';
   const label = brief(args.name);
   const window = brief(args.window_title || args.app);
