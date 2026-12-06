@@ -3912,6 +3912,19 @@ async fn check_for_update(app: tauri::AppHandle) -> Result<Option<String>, Strin
     Ok(found.map(|u| u.version))
 }
 
+/// Brings the main window to the front so the Windows admin prompt has a foreground parent.
+fn bring_to_front(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = w.set_always_on_top(false);
+    }
+}
+
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle, expected_version: String) -> Result<(), String> {
     if !updates_allowed(&app) {
@@ -3924,7 +3937,9 @@ async fn install_update(app: tauri::AppHandle, expected_version: String) -> Resu
     if update.version != expected_version {
         return Err("A different version is now available. Close this prompt and check for updates again.".into());
     }
-    update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+    let bytes = update.download(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+    bring_to_front(&app);
+    update.install(bytes).map_err(|e| e.to_string())?;
     app.restart();
 }
 
