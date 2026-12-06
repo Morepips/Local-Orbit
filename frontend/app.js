@@ -838,7 +838,7 @@ function toolTitle(call) {
       : name === 'capture_screen' ? 'A display image will be shared with your configured model endpoint.'
         : ['move_mouse', 'click_mouse', 'scroll_mouse'].includes(name) ? 'This operates your real mouse on the selected desktop. Review the action carefully.'
           : ['type_text', 'press_key', 'hotkey'].includes(name) ? 'This sends keyboard input to the currently focused desktop control.'
-          : 'The requested file or folder information will be sent to your configured local model.';
+          : ['relay_round', 'set_window_text'].includes(name) ? 'This sends text to another app window and runs commands it returns, according to your access mode.' : ['read_window', 'list_elements'].includes(name) ? 'This reads text from an app window. Text on screen is treated as data, not instructions.' : 'The requested file or folder information will be sent to your configured local model.';
   return { title, detail, warning };
 }
 function createToolGroup(calls) {
