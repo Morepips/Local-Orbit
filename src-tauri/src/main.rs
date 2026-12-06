@@ -3080,7 +3080,7 @@ async fn agent_chat_inner(
             .map_err(|_| "The model returned a malformed tool request.".to_string())?,
         _ => Vec::new(),
     };
-    let known = tool_definitions();
+    let known = tool_definitions(); let (message, content, calls) = recover_tool_call(message, content, calls, &known);
     for call in &calls {
         let provided = known.iter().any(|tool| {
             tool.pointer("/function/name").and_then(Value::as_str) == Some(call.function.name.as_str())
@@ -4049,4 +4049,51 @@ static RELAY_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new
 #[tauri::command]
 fn take_relay_log() -> Vec<String> {
     std::mem::take(&mut *RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn parse_text_tool_call(content: &str, known: &[Value]) -> Option<(String, String)> {
+    let body = content.trim().strip_prefix("<tool_call>")?.strip_suffix("</tool_call>")?.trim();
+    let (name, mut rest) = body.strip_prefix("<function=")?.strip_suffix("</function>")?.split_once('>')?;
+    let tool = known.iter().find(|t| t.pointer("/function/name").and_then(Value::as_str) == Some(name))?;
+    let mut args = serde_json::Map::new();
+    while !rest.trim().is_empty() {
+        let (key, after) = rest.trim_start().strip_prefix("<parameter=")?.split_once('>')?;
+        let (value, tail) = after.split_once("</parameter>")?;
+        let kind = tool.pointer(&format!("/function/parameters/properties/{key}/type")).and_then(Value::as_str);
+        let parsed: Value = if kind == Some("string") {
+            Value::String(value.trim_matches(['\r', '\n']).to_string())
+        } else {
+            serde_json::from_str(value.trim()).ok()?
+        };
+        args.insert(key.to_string(), parsed);
+        rest = tail;
+    }
+    Some((name.to_string(), Value::Object(args).to_string()))
+}
+
+fn recover_tool_call(mut message: Value, content: String, calls: Vec<AgentToolCall>, known: &[Value]) -> (Value, String, Vec<AgentToolCall>) {
+    if calls.is_empty() {
+        if let Some((name, args)) = parse_text_tool_call(&content, known) {
+            let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+            let raw = json!([{"id": format!("text-{id}"), "type": "function", "function": {"name": name, "arguments": args}}]);
+            if let Ok(parsed) = serde_json::from_value::<Vec<AgentToolCall>>(raw.clone()) {
+                message["tool_calls"] = raw;
+                message["content"] = json!("");
+                return (message, String::new(), parsed);
+            }
+        }
+    }
+    (message, content, calls)
+}
+
+#[cfg(test)]
+mod text_tool_call_tests {
+    #[test]
+    fn only_a_whole_reply_counts() {
+        let known = vec![serde_json::json!({"function": {"name": "computer"}})];
+        let call = "<tool_call> <function=computer> <parameter=actions> [{\"kind\": \"Screenshot\"}] </parameter> </function> </tool_call>";
+        assert!(super::parse_text_tool_call(call, &known).is_some());
+        assert!(super::parse_text_tool_call(&format!("Example: {call}"), &known).is_none());
+        assert!(super::parse_text_tool_call(call, &[]).is_none());
+    }
 }
