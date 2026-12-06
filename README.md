@@ -72,3 +72,8 @@ Orbit can ask the Spotify desktop app to play a song by controlling its window. 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Relay safety
+
+Full access mode runs relay commands without asking. Ask mode (the default for new installs) prompts before anything beyond simple read-only commands. Press Esc at any time to stop the relay.
+
