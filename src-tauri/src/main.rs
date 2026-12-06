@@ -43,7 +43,7 @@ use windows::Win32::{
     System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED},
     Foundation::{POINT, RECT},
     Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
-    UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, MOD_SHIFT, VK_ESCAPE},
+    UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_ESCAPE},
     UI::{
         Accessibility::{
             CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
@@ -158,47 +158,100 @@ fn set_mouse_overlay(
     };
     *current = update.clone();
     drop(current);
+    let windows = overlay_windows(&app);
     if !active {
-        if let Some(window) = app.get_webview_window("mouse-activity-overlay") {
-            let _ = window.emit("mouse-overlay:update", update);
+        let _ = app.emit("mouse-overlay:update", update);
+        for window in &windows {
             window
                 .hide()
                 .map_err(|e| format!("Could not hide mouse activity indicator: {e}"))?;
         }
         return Ok(());
     }
-    let window = app
-        .get_webview_window("mouse-activity-overlay")
-        .ok_or("Mouse activity overlay was not initialized at app startup.")?;
-    if window.is_visible().unwrap_or(false) {
-        let _ = window.emit("mouse-overlay:update", update);
+    if windows.is_empty() {
+        return Err("Mouse activity overlay was not initialized at app startup.".into());
+    }
+    if windows.iter().all(|window| window.is_visible().unwrap_or(false)) {
+        let _ = app.emit("mouse-overlay:update", update);
         return Ok(());
     }
-    let monitor_id = *agent
-        .active_monitor
-        .lock()
-        .map_err(|_| "Desktop display selection is unavailable.".to_string())?;
-    if let Ok(screen) = operator_display(&app, monitor_id) {
+    let screens = Monitor::all().map_err(|e| format!("Could not list displays: {e}"))?;
+    for (index, window) in windows.iter().enumerate() {
+        let Some(screen) = screens.get(index) else {
+            let _ = window.hide();
+            continue;
+        };
         let x = screen.x().map_err(|e| e.to_string())?;
         let y = screen.y().map_err(|e| e.to_string())?;
         let width = screen.width().map_err(|e| e.to_string())?;
         let height = screen.height().map_err(|e| e.to_string())?;
         use tauri::{PhysicalPosition, PhysicalSize};
-        let position = PhysicalPosition::new(x, y);
-        let size = PhysicalSize::new(width, height);
-        if window.inner_position().ok() != Some(position) {
-            window.set_position(position)
-                .map_err(|e| format!("Could not position the control frame: {e}"))?;
-        }
-        if window.inner_size().ok() != Some(size) {
-            window.set_size(size)
-                .map_err(|e| format!("Could not size the control frame: {e}"))?;
+        window.set_position(PhysicalPosition::new(x, y))
+            .map_err(|e| format!("Could not position the control frame: {e}"))?;
+        window.set_size(PhysicalSize::new(width, height))
+            .map_err(|e| format!("Could not size the control frame: {e}"))?;
+        window
+            .show()
+            .map_err(|e| format!("Could not show mouse activity indicator: {e}"))?;
+        // Windows can inset a borderless window by a few pixels. Shift it back
+        // so the frame reaches the monitor edge.
+        if let Ok(inner) = window.inner_position() {
+            if (inner.x, inner.y) != (x, y) {
+                let _ = window.set_position(PhysicalPosition::new(2 * x - inner.x, 2 * y - inner.y));
+            }
         }
     }
-    let _ = window.emit("mouse-overlay:update", update);
-    window
-        .show()
-        .map_err(|e| format!("Could not show mouse activity indicator: {e}"))
+    let _ = app.emit("mouse-overlay:update", update);
+    Ok(())
+}
+
+const OVERLAY_PREFIX: &str = "mouse-activity-overlay-";
+
+fn overlay_windows(app: &AppHandle) -> Vec<tauri::WebviewWindow> {
+    let mut windows: Vec<_> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| label.starts_with(OVERLAY_PREFIX))
+        .collect();
+    windows.sort_by(|a, b| a.0.cmp(&b.0));
+    windows.into_iter().map(|(_, window)| window).collect()
+}
+
+#[tauri::command]
+fn read_image_data_url(path: String) -> Result<String, String> {
+    let p = std::path::PathBuf::from(path.trim());
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return Err("Only png, jpg, gif and webp images can be shown.".into()),
+    };
+    if !p.is_absolute() {
+        return Err("Use the full path of the image.".into());
+    }
+    let meta = std::fs::metadata(&p).map_err(|e| format!("Could not read the image: {e}"))?;
+    if !meta.is_file() || meta.len() > 5 * 1024 * 1024 {
+        return Err("The image must be a file up to 5 MB.".into());
+    }
+    let bytes = std::fs::read(&p).map_err(|e| format!("Could not read the image: {e}"))?;
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 32);
+    out.push_str("data:");
+    out.push_str(mime);
+    out.push_str(";base64,");
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -214,6 +267,29 @@ fn cancel_agent_turn(app: AppHandle, state: State<'_, AgentState>, turn_id: u64)
     set_mouse_overlay(app.clone(), overlay, false, String::new(), String::new(), Some(turn_id))
 }
 
+// While set, the stop hotkey is released so Orbit can send Esc to another app.
+static ORBIT_PRESSING_ESC: AtomicBool = AtomicBool::new(false);
+
+struct OwnEscape;
+
+impl OwnEscape {
+    fn hold(needed: bool) -> Option<Self> {
+        if !needed {
+            return None;
+        }
+        ORBIT_PRESSING_ESC.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(120));
+        Some(Self)
+    }
+}
+
+impl Drop for OwnEscape {
+    fn drop(&mut self) {
+        thread::sleep(Duration::from_millis(120));
+        ORBIT_PRESSING_ESC.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(windows)]
 fn start_stop_hotkey(app: AppHandle, active: std::sync::Arc<AtomicBool>) {
     thread::spawn(move || unsafe {
@@ -221,9 +297,9 @@ fn start_stop_hotkey(app: AppHandle, active: std::sync::Arc<AtomicBool>) {
         let _ = PeekMessageW(&mut initial_message, None, 0, 0, PM_REMOVE);
         let mut registered = false;
         loop {
-            let working = active.load(Ordering::Acquire);
+            let working = active.load(Ordering::Acquire) && !ORBIT_PRESSING_ESC.load(Ordering::Acquire);
             if working && !registered {
-                registered = RegisterHotKey(None, 0x4A52, MOD_SHIFT | MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok();
+                registered = RegisterHotKey(None, 0x4A52, MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok();
             } else if !working && registered {
                 let _ = UnregisterHotKey(None, 0x4A52);
                 registered = false;
@@ -1041,9 +1117,9 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
     if bounds.capture_id != capture_id {
         return Err("That capture_id does not match the latest screenshot. Use the capture_id from the latest capture_screen result; the screenshot is still available.".into());
     }
-    if bounds.captured_at.elapsed() > Duration::from_secs(30) {
+    if bounds.captured_at.elapsed() > Duration::from_secs(120) {
         return Err(
-            "That screenshot is over 30 seconds old. Capture the display again before acting."
+            "That screenshot is over 2 minutes old. Capture the display again before acting."
                 .into(),
         );
     }
@@ -1125,12 +1201,9 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
     if name == "click_mouse" {
         #[cfg(windows)]
         {
-            let mut cursor = POINT::default();
-            unsafe { GetCursorPos(&mut cursor) }
-                .map_err(|e| format!("Could not confirm the mouse position: {e}"))?;
-            if (cursor.x, cursor.y) != (x, y) {
-                return Err("The pointer shifted before the click. No click was sent. Check the desktop before retrying.".into());
-            }
+            // Put the pointer back on target in case it was nudged.
+            unsafe { SetCursorPos(x, y) }
+                .map_err(|e| format!("Windows could not move the mouse: {e}"))?;
         }
         require_computer_control(state)?;
         enigo
@@ -1154,80 +1227,76 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
 }
 
 fn show_pointer_feedback(app: &AppHandle, state: &AgentState, x: i32, y: i32, phase: &str) {
-    let Some(window) = active_mouse_overlay(app, state) else {
+    if !mouse_overlay_active(app, state) {
         return;
-    };
-    let Some((left, top, width, height)) = Monitor::all().ok().and_then(|monitors| {
-        monitors.iter().find_map(|monitor| {
-            let (left, top, width, height) = (monitor.x().ok()?, monitor.y().ok()?, monitor.width().ok()?, monitor.height().ok()?);
-            let (dx, dy) = (i64::from(x) - i64::from(left), i64::from(y) - i64::from(top));
-            (dx >= 0 && dy >= 0 && dx < i64::from(width) && dy < i64::from(height))
-                .then_some((left, top, width, height))
-        })
-    }) else {
-        return;
-    };
-    use tauri::{PhysicalPosition, PhysicalSize};
-    let position = PhysicalPosition::new(left, top);
-    let size = PhysicalSize::new(width, height);
-    if window.inner_position().ok() != Some(position) {
-        let _ = window.set_position(position);
     }
-    if window.inner_size().ok() != Some(size) {
-        let _ = window.set_size(size);
+    for window in overlay_windows(app) {
+        let (Ok(origin), Ok(size)) = (window.inner_position(), window.inner_size()) else {
+            continue;
+        };
+        if let Some((nx, ny)) = point_in_overlay((x, y), (origin.x, origin.y), (size.width, size.height)) {
+            let _ = app.emit("mouse-overlay:pointer", json!({
+                "x": nx, "y": ny, "phase": phase, "target": window.label(),
+            }));
+            return;
+        }
     }
-    let _ = window.emit("mouse-overlay:pointer", json!({
-        "x": (f64::from(x) - f64::from(left)) / f64::from(width),
-        "y": (f64::from(y) - f64::from(top)) / f64::from(height),
-        "phase": phase,
-    }));
 }
 
-fn active_mouse_overlay(app: &AppHandle, state: &AgentState) -> Option<tauri::WebviewWindow> {
-    let active = app.state::<MouseOverlayState>().0.lock()
+/// Position of a desktop pixel inside one overlay, as fractions of its size.
+fn point_in_overlay(point: (i32, i32), origin: (i32, i32), size: (u32, u32)) -> Option<(f64, f64)> {
+    if size.0 == 0 || size.1 == 0 {
+        return None;
+    }
+    let x = (f64::from(point.0) - f64::from(origin.0)) / f64::from(size.0);
+    let y = (f64::from(point.1) - f64::from(origin.1)) / f64::from(size.1);
+    ((0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)).then_some((x, y))
+}
+
+fn mouse_overlay_active(app: &AppHandle, state: &AgentState) -> bool {
+    app.state::<MouseOverlayState>().0.lock()
         .map(|overlay| overlay.active && overlay.turn_id == state.turn_id)
-        .unwrap_or(false);
-    app.get_webview_window("mouse-activity-overlay").filter(|_| active)
+        .unwrap_or(false)
 }
 
 #[cfg(windows)]
 fn move_visible_cursor(app: &AppHandle, state: &AgentState, x: i32, y: i32) -> Result<(), String> {
     let mut start = POINT::default();
     unsafe { GetCursorPos(&mut start) }.map_err(|e| format!("Could not read the mouse position: {e}"))?;
-    let mut previous = (start.x, start.y);
-    if previous == (x, y) {
+    if (start.x, start.y) == (x, y) {
         return Ok(());
     }
-    let overlay = active_mouse_overlay(app, state).and_then(|window| {
-        let origin = window.inner_position().ok()?;
-        let size = window.inner_size().ok()?;
-        (size.width > 0 && size.height > 0).then_some((window, origin, size))
-    });
-    const STEPS: i64 = 12;
-    for step in 1..=STEPS {
+    let overlays: Vec<_> = if mouse_overlay_active(app, state) {
+        overlay_windows(app)
+            .into_iter()
+            .filter_map(|window| {
+                let origin = window.inner_position().ok()?;
+                let size = window.inner_size().ok()?;
+                Some((window.label().to_string(), (origin.x, origin.y), (size.width, size.height)))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let steps: i64 = (f64::from(x - start.x).hypot(f64::from(y - start.y)) / 10.0).clamp(20.0, 100.0) as i64;
+    for step in 1..=steps {
         require_computer_control(state)?;
-        let mut cursor = POINT::default();
-        unsafe { GetCursorPos(&mut cursor) }.map_err(|e| format!("Could not read the mouse position: {e}"))?;
-        if (cursor.x, cursor.y) != previous {
-            return Err("The pointer moved during this action. Check the desktop before retrying.".into());
-        }
         let interpolate = |from: i32, to: i32| {
-            (i64::from(from) + (i64::from(to) - i64::from(from)) * step / STEPS) as i32
+            (i64::from(from) + (i64::from(to) - i64::from(from)) * step / steps) as i32
         };
         unsafe { SetCursorPos(interpolate(start.x, x), interpolate(start.y, y)) }
             .map_err(|e| format!("Windows could not move the mouse: {e}"))?;
         // Windows can clamp intermediate points that land between displays.
+        let mut cursor = POINT::default();
         unsafe { GetCursorPos(&mut cursor) }.map_err(|e| format!("Could not read the mouse position: {e}"))?;
-        previous = (cursor.x, cursor.y);
-        if let Some((window, origin, size)) = &overlay {
-            let x = (f64::from(cursor.x) - f64::from(origin.x)) / f64::from(size.width);
-            let y = (f64::from(cursor.y) - f64::from(origin.y)) / f64::from(size.height);
-            if (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y) {
-                let _ = window.emit("mouse-overlay:motion", json!({ "x": x, "y": y }));
+        for (label, origin, size) in &overlays {
+            if let Some((x, y)) = point_in_overlay((cursor.x, cursor.y), *origin, *size) {
+                let _ = app.emit("mouse-overlay:motion", json!({ "x": x, "y": y, "target": label }));
+                break;
             }
         }
-        if step < STEPS {
-            std::thread::sleep(std::time::Duration::from_millis(28));
+        if step < steps { std::thread::sleep(std::time::Duration::from_millis(6));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     Ok(())
@@ -1422,6 +1491,7 @@ fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState, app: &A
         _ => return Err("Supported keys: enter, tab, escape, backspace, delete, space, left, right, up, down, home, end.".into()),
     };
     require_computer_control(state)?;
+    let _own_escape = OwnEscape::hold(key == Key::Escape);
     enigo
         .key(key, Direction::Click)
         .map_err(|e| format!("Could not press {key_name}: {e}"))?;
@@ -1553,6 +1623,532 @@ fn focus_desktop_window(window_filter: &str, state: &AgentState) -> Result<Strin
 }
 
 #[cfg(windows)]
+fn set_window_text(
+    title_filter: &str,
+    control_name: &str,
+    text: &str,
+    submit: bool,
+    state: &AgentState,
+) -> Result<String, String> {
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationInvokePattern, IUIAutomationValuePattern, UIA_InvokePatternId, UIA_ValuePatternId,
+    };
+    let wanted = title_filter.trim().to_lowercase();
+    if wanted.is_empty() {
+        return Err("Provide part of the window title.".into());
+    }
+    if text.is_empty() || text.chars().count() > 4000 {
+        return Err("Provide between 1 and 4000 characters of text.".into());
+    }
+    require_computer_control(state)?;
+    with_ui_automation(|automation| unsafe {
+        let root = automation
+            .GetRootElement()
+            .map_err(|e| format!("Could not inspect the Windows desktop: {e}"))?;
+        let condition = automation
+            .CreateTrueCondition()
+            .map_err(|e| format!("Could not create a Windows UI query: {e}"))?;
+        let windows = root
+            .FindAll(TreeScope_Children, &condition)
+            .map_err(|e| format!("Could not list desktop windows: {e}"))?;
+        let mut best = None;
+        for index in 0..windows.Length().unwrap_or(0).min(80) {
+            let Ok(window) = windows.GetElement(index) else {
+                continue;
+            };
+            if window
+                .CurrentProcessId()
+                .map(|pid| pid as u32 == std::process::id())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let title = window.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+            let lower = title.to_lowercase();
+            if title.trim().is_empty() || !lower.contains(&wanted) {
+                continue;
+            }
+            let score = if lower == wanted { 2 } else if lower.starts_with(&wanted) { 1 } else { 0 };
+            if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                best = Some((score, window, title));
+            }
+        }
+        let Some((_, window, title)) = best else {
+            return Err("No open window has a title containing that text.".into());
+        };
+        let want = control_name.trim().to_lowercase();
+        let items = window
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("Could not read that window: {e}"))?;
+        let mut target = None;
+        for i in 0..items.Length().unwrap_or(0).min(4000) {
+            let Ok(element) = items.GetElement(i) else {
+                continue;
+            };
+            let role = element
+                .CurrentControlType()
+                .map(|kind| control_role(kind.0))
+                .unwrap_or("Control");
+            if role != "Edit" || element.CurrentIsOffscreen().unwrap_or_default().as_bool() {
+                continue;
+            }
+            let name = element.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+            if !want.is_empty() && !name.to_lowercase().contains(&want) {
+                continue;
+            }
+            target = Some((element, name));
+            break;
+        }
+        let Some((field, field_name)) = target else {
+            return Err("No visible text box matched. Call read_window to see the [Edit] controls and their names.".into());
+        };
+        let _ = field.SetFocus();
+        let pattern: IUIAutomationValuePattern = field
+            .GetCurrentPatternAs(UIA_ValuePatternId)
+            .map_err(|e| format!("That text box cannot be written directly: {e}"))?;
+        pattern
+            .SetValue(&windows::core::BSTR::from(text))
+            .map_err(|e| format!("The app refused the text: {e}"))?;
+        let back = pattern.CurrentValue().map(|v| v.to_string()).unwrap_or_default();
+        if !back.trim().is_empty() && !back.split_whitespace().collect::<Vec<_>>().join(" ").contains(&text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(24).collect::<String>()) {
+            return Err("The app did not keep the text. Nothing was sent.".into());
+        }
+        let wrote = format!("Wrote {} characters into \"{}\" in {}.", text.chars().count(), field_name, title);
+        if !submit {
+            return Ok(wrote);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let buttons = window
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("Could not read that window: {e}"))?;
+        for i in 0..buttons.Length().unwrap_or(0).min(4000) {
+            let Ok(element) = buttons.GetElement(i) else {
+                continue;
+            };
+            let role = element
+                .CurrentControlType()
+                .map(|kind| control_role(kind.0))
+                .unwrap_or("Control");
+            if role != "Button" || !element.CurrentIsEnabled().unwrap_or_default().as_bool() {
+                continue;
+            }
+            let name = element.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+            if !matches!(name.trim().to_lowercase().as_str(), "send message" | "send") {
+                continue;
+            }
+            let pressed = element
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .map_err(|e| format!("not invokable: {e}"))
+                .and_then(|invoke| invoke.Invoke().map_err(|e| format!("invoke failed: {e}")));
+            match pressed {
+                Ok(()) => return Ok(format!("{wrote} Pressed \"{name}\".")),
+                Err(first) => {
+                    // Some apps refuse Invoke. A real click on the button does the same thing for the person.
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+                    if let Ok(rect) = element.CurrentBoundingRectangle() {
+                        if rect.right > rect.left && rect.bottom > rect.top {
+                            let (cx, cy) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+                            let mut before = POINT::default();
+                            let _ = GetCursorPos(&mut before);
+                            if SetCursorPos(cx, cy).is_ok() {
+                                std::thread::sleep(std::time::Duration::from_millis(80));
+                                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                                std::thread::sleep(std::time::Duration::from_millis(80));
+                                let _ = SetCursorPos(before.x, before.y);
+                                return Ok(format!("{wrote} Pressed \"{name}\" by click ({first})."));
+                            }
+                        }
+                    }
+                    return Ok(format!("{wrote} Could not press \"{name}\": {first}. Ask the user to press Enter."));
+                }
+            }
+        }
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_BACK, VK_MENU, VK_RETURN, VK_SPACE};
+            let tap = |key: u8| {
+                keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            };
+            tap(VK_MENU.0 as u8);
+            let _ = window.SetFocus();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let _ = field.SetFocus();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let in_front = automation
+                .ElementFromHandle(GetForegroundWindow())
+                .and_then(|w| w.CurrentName())
+                .map(|n| n.to_string() == title)
+                .unwrap_or(false);
+            if !in_front {
+                return Ok(format!("{wrote} No Send button appeared and Windows would not bring the window forward, so nothing was sent. Ask the user to press Enter."));
+            }
+            tap(VK_SPACE.0 as u8);
+            tap(VK_BACK.0 as u8);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            tap(VK_RETURN.0 as u8);
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            let left = pattern.CurrentValue().map(|v| v.to_string()).unwrap_or_default();
+            if left.trim().is_empty() {
+                Ok(format!("{wrote} No Send button appeared, so Enter was pressed. The box is now empty: sent."))
+            } else {
+                Ok(format!("{wrote} Enter was pressed but the text is still in the box. It may not have sent. Ask the user to press Enter."))
+            }
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn set_window_text(_title_filter: &str, _control_name: &str, _text: &str, _submit: bool, _state: &AgentState) -> Result<String, String> {
+    Err("Writing into a window needs Windows.".into())
+}
+
+#[cfg(windows)]
+fn window_page_text(title_filter: &str) -> Result<(String, String), String> {
+    use windows::Win32::UI::Accessibility::{IUIAutomationTextPattern, UIA_TextPatternId};
+    let wanted = title_filter.trim().to_lowercase();
+    if wanted.is_empty() {
+        return Err("Provide part of the window title.".into());
+    }
+    with_ui_automation(|automation| unsafe {
+        let root = automation
+            .GetRootElement()
+            .map_err(|e| format!("Could not inspect the Windows desktop: {e}"))?;
+        let condition = automation
+            .CreateTrueCondition()
+            .map_err(|e| format!("Could not create a Windows UI query: {e}"))?;
+        let windows = root
+            .FindAll(TreeScope_Children, &condition)
+            .map_err(|e| format!("Could not list desktop windows: {e}"))?;
+        let mut best = None;
+        for index in 0..windows.Length().unwrap_or(0).min(80) {
+            let Ok(window) = windows.GetElement(index) else {
+                continue;
+            };
+            if window
+                .CurrentProcessId()
+                .map(|pid| pid as u32 == std::process::id())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let title = window.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+            let lower = title.to_lowercase();
+            if title.trim().is_empty() || !lower.contains(&wanted) {
+                continue;
+            }
+            let score = if lower == wanted { 2 } else if lower.starts_with(&wanted) { 1 } else { 0 };
+            if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                best = Some((score, window, title));
+            }
+        }
+        let Some((_, window, title)) = best else {
+            return Err("No open window has a title containing that text.".into());
+        };
+        let items = window
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("Could not read that window: {e}"))?;
+        for i in 0..items.Length().unwrap_or(0).min(4000) {
+            let Ok(element) = items.GetElement(i) else {
+                continue;
+            };
+            let id = element.CurrentAutomationId().map(|s| s.to_string()).unwrap_or_default();
+            if id != "RootWebArea" || element.CurrentName().map(|n| n.to_string()).unwrap_or_default().trim().is_empty() {
+                continue;
+            }
+            let pattern: IUIAutomationTextPattern = element
+                .GetCurrentPatternAs(UIA_TextPatternId)
+                .map_err(|e| format!("This window does not expose its page text: {e}"))?;
+            let range = pattern
+                .DocumentRange()
+                .map_err(|e| format!("Could not read the page text: {e}"))?;
+            let text = range
+                .GetText(-1)
+                .map_err(|e| format!("Could not read the page text: {e}"))?
+                .to_string();
+            return Ok((title, text));
+        }
+        Err("This window has no readable page text. Use read_window instead.".into())
+    })
+}
+
+/// Command blocks written between a line ORBIT-RUN and a line ORBIT-END, exactly as written.
+fn relay_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "ORBIT-RUN" {
+            current = Some(Vec::new());
+            continue;
+        }
+        if trimmed == "ORBIT-END" {
+            if let Some(lines) = current.take() {
+                let block = lines.join("\n").trim().to_string();
+                if !block.is_empty() {
+                    blocks.push(block);
+                }
+            }
+            continue;
+        }
+        if let Some(lines) = current.as_mut() {
+            lines.push(line.trim_end());
+            if lines.len() > 60 {
+                current = None;
+            }
+        }
+    }
+    blocks
+}
+
+/// Words that make a relayed block ask the user instead of running.
+fn relay_blocked_word(block: &str) -> Option<String> {
+    const BLOCKED: &[&str] = &[
+        "remove-item", "rm", "rmdir", "rd", "del", "erase", "format-volume", "clear-disk", "diskpart",
+        "reg", "regedit", "set-itemproperty", "new-itemproperty", "remove-itemproperty",
+        "stop-computer", "restart-computer", "shutdown", "invoke-expression", "iex", "-encodedcommand",
+        "invoke-webrequest", "iwr", "curl", "wget", "start-bitstransfer", "msiexec", "winget", "choco",
+        "install-module", "install-package", "stop-process", "taskkill", "run-local-orbit",
+        "set-executionpolicy", "schtasks",
+    ];
+    block
+        .to_lowercase()
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+        .find(|word| BLOCKED.contains(word))
+        .map(str::to_string)
+}
+
+#[cfg(windows)]
+fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load(std::sync::atomic::Ordering::SeqCst) { return None; }
+    use std::os::windows::process::CommandExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_TRY: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    if now < LAST_TRY.load(Ordering::Relaxed) + 6 {
+        return None;
+    }
+    LAST_TRY.store(now, Ordering::Relaxed);
+    let out = std::env::temp_dir().join("orbit-copy.txt");
+    let _ = std::fs::write(&out, "");
+    let script = r#"Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; $old=Get-Clipboard -Raw; $w=[Windows.Automation.AutomationElement]::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq 'TITLE' } | Select-Object -First 1; if(-not $w){exit}; $b=@($w.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq 'Copy to clipboard' }); if(-not $b.Count){exit}; $b[-1].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 500; $new=Get-Clipboard -Raw; if($old){ Set-Clipboard -Value $old }; [IO.File]::WriteAllText('OUTFILE',$new)"#
+        .replace("TITLE", &title_filter.replace('\'', ""))
+        .replace("OUTFILE", &out.to_string_lossy());
+    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).creation_flags(0x0800_0000).status();
+    let text = std::fs::read_to_string(&out).ok()?;
+    let block = text.lines().filter(|l| !matches!(l.trim(), "ORBIT-RUN" | "ORBIT-END" | "ORBIT_RUN" | "ORBIT_END")).collect::<Vec<_>>().join("\n").trim().to_string();
+    if block.is_empty() { None } else { Some(block) }
+}
+
+#[cfg(windows)]
+fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, state: &AgentState) -> Result<String, String> {
+    let mut rounds = 0u32;
+    let mut quiet = 0u32;
+    let mut last = String::new();
+    loop {
+        state.require_running_turn()?;
+        let out = relay_round_once(title_filter, control_name, wait_secs, state)?;
+        if out.starts_with("USAGE LIMIT") || out.contains("ORBIT_DONE") {
+            return Ok(out);
+        }
+        if out.starts_with("No new") {
+            quiet += 1;
+            if quiet >= 10 {
+                return Ok(format!("Relay finished after {rounds} rounds with nothing new for a while. Stop now and report in one sentence. Last result: {last}"));
+            }
+        } else {
+            quiet = 0;
+            rounds += 1;
+            last = out;
+            if rounds >= 40 {
+                return Ok(format!("Relay stopped at {rounds} rounds. Stop now and report in one sentence. Last result: {last}"));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, state: &AgentState) -> Result<String, String> {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    state.require_running_turn()?;
+    let deadline = Instant::now() + Duration::from_secs(wait_secs.clamp(5, 240));
+    let block = loop {
+        require_computer_control(state)?; let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); CLIP_OK.store(full || *CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your clipboard to read code blocks? Your text clipboard is restored afterwards.")), std::sync::atomic::Ordering::SeqCst);
+        let (_, text) = window_page_text(title_filter)?;
+        if let Some(banner) = text.lines().map(str::trim).find(|l| {
+            let pct: String = l.trim_start_matches("Over ").chars().take_while(|c| c.is_ascii_digit()).collect();
+            l.contains("% of your") && l.contains("limit") && l.contains("Resets") && pct.parse::<u32>().map_or(false, |n| n >= 90)
+        }) {
+            let note = save_handoff(title_filter, control_name, state)?; return Ok(note + &format!("USAGE LIMIT: the other window says \"{banner}\". Stop the relay now and run nothing else. In one sentence tell the user the limit and the reset time, and say a handoff summary is needed."));
+        }
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let last_end = lines.iter().rposition(|line| *line == "ORBIT-END");
+        let last_done = lines.iter().rposition(|line| *line == "ORBIT-DONE");
+        if let Some(done) = last_done {
+            if last_end.is_none_or(|end| done > end) {
+                return Ok("The other window said ORBIT-DONE. The relay is finished; stop here.".into());
+            }
+        }
+            let key = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut ran: Vec<String> = std::fs::read_to_string(std::env::temp_dir().join("orbit-ran.txt")).unwrap_or_default().split('\u{1}').map(key).collect();
+            ran.extend(std::fs::read_to_string(std::env::temp_dir().join("orbit-last.txt")).ok().map(|s| key(&s)));
+            ran.extend(LAST.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(key));
+            let unseen = |b: &String| !ran.contains(&key(b));
+            if let Some(newest) = relay_blocks(&text).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)) {
+                std::thread::sleep(Duration::from_secs(8)); state.require_running_turn()?; let (_, again) = window_page_text(title_filter)?; if relay_blocks(&again).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)).as_ref() == Some(&newest) { break newest; }
+            }
+        if Instant::now() >= deadline {
+            return Ok("No new ORBIT-RUN block appeared. The other side may still be writing; call relay_round again, or stop if this keeps happening.".into());
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+    };
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay read: {}", block.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
+
+    let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); state.require_running_turn()?; let message = if let Some(word) = (if full { None } else { if relay_read_only(&block) || relay_user_allows(&block) { None } else { Some("a command the user did not allow, or one too long to show".to_string()) } }) {
+        format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")
+    } else {
+        let output = match shell_tool::run(&block, 90, false) {
+            Ok(text) => text,
+            Err(text) => text,
+        };
+        let lines: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
+        let keep = lines.len().saturating_sub(15);
+        let mut tail = lines[keep..]
+            .iter()
+            .map(|line| line.chars().take(180).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if tail.chars().count() > 1100 {
+            tail = tail.chars().take(1100).collect();
+        }
+        format!("Orbit relay result: {tail}")
+    }
+    .replace("ORBIT-", "ORBIT_");
+
+    let sent = match set_window_text(title_filter, control_name, &message, true, state) {
+        Ok(done) => done,
+        Err(first) if !control_name.trim().is_empty() => {
+            set_window_text(title_filter, "", &message, true, state).map_err(|second| format!("{first} / {second}"))?
+        }
+        Err(first) => return Err(first),
+    };
+    Ok(format!(
+        "Ran a {} character block. {sent}\nRound finished. If the user asked for one round, STOP NOW and report this result in one sentence. Only call relay_round again if the user asked for more rounds.",
+        block.chars().count()
+    ))
+}
+
+#[cfg(not(windows))]
+fn relay_round(_title_filter: &str, _control_name: &str, _wait_secs: u64, _state: &AgentState) -> Result<String, String> {
+    Err("The relay needs Windows.".into())
+}
+
+#[cfg(windows)]
+fn read_window_text(title_filter: &str, offset: usize, from_end: bool) -> Result<String, String> {
+    const PAGE: usize = 6000;
+    let wanted = title_filter.trim().to_lowercase();
+    if wanted.is_empty() {
+        return Err("Provide part of the window title.".into());
+    }
+    with_ui_automation(|automation| unsafe {
+        let root = automation
+            .GetRootElement()
+            .map_err(|e| format!("Could not inspect the Windows desktop: {e}"))?;
+        let condition = automation
+            .CreateTrueCondition()
+            .map_err(|e| format!("Could not create a Windows UI query: {e}"))?;
+        let windows = root
+            .FindAll(TreeScope_Children, &condition)
+            .map_err(|e| format!("Could not list desktop windows: {e}"))?;
+        let mut best = None;
+        for index in 0..windows.Length().unwrap_or(0).min(80) {
+            let Ok(window) = windows.GetElement(index) else {
+                continue;
+            };
+            if window
+                .CurrentProcessId()
+                .map(|pid| pid as u32 == std::process::id())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let title = window.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+            let lower = title.to_lowercase();
+            if title.trim().is_empty() || !lower.contains(&wanted) {
+                continue;
+            }
+            let score = if lower == wanted { 2 } else if lower.starts_with(&wanted) { 1 } else { 0 };
+            if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                best = Some((score, window, title));
+            }
+        }
+        let Some((_, window, title)) = best else {
+            return Err(format!(
+                "No open window has a title containing \"{}\". Use focus_app or inspect_desktop to find the exact name.",
+                title_filter.trim().chars().take(80).collect::<String>()
+            ));
+        };
+        let items = window
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("Could not read that window: {e}"))?;
+        let mut lines: Vec<String> = Vec::new();
+        for i in 0..items.Length().unwrap_or(0).min(4000) {
+            let Ok(element) = items.GetElement(i) else {
+                continue;
+            };
+            let name = element.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let role = element
+                .CurrentControlType()
+                .map(|kind| control_role(kind.0))
+                .unwrap_or("Control");
+            let line = match role {
+                "Text" => name.to_string(),
+                "Button" | "Hyperlink" | "MenuItem" | "TabItem" | "CheckBox" | "RadioButton"
+                | "ComboBox" | "Edit" | "SplitButton" => format!("[{role}] {name}"),
+                _ => continue,
+            };
+            if lines.last() != Some(&line) {
+                lines.push(line);
+            }
+        }
+        let chars: Vec<char> = lines.join("\n").chars().collect();
+        let total = chars.len();
+        if total == 0 {
+            return Ok(format!(
+                "Window: {title}\nNo readable text is exposed. Use capture_screen as a visual fallback."
+            ));
+        }
+        let start = if from_end { total.saturating_sub(PAGE) } else { offset.min(total) };
+        let end = (start + PAGE).min(total);
+        let mut out = format!(
+            "Window: {title}\nCharacters {start}-{end} of {total}. Controls are marked [Button], [Edit] and so on.\n\n"
+        );
+        out.push_str(&chars[start..end].iter().collect::<String>());
+        if end < total {
+            out.push_str(&format!("\n\n[More text: call read_window again with offset={end}.]"));
+        }
+        if start > 0 {
+            out.push_str(&format!(
+                "\n[Earlier text exists: call read_window with offset={}.]",
+                start.saturating_sub(PAGE)
+            ));
+        }
+        Ok(out)
+    })
+}
+
+#[cfg(not(windows))]
+fn read_window_text(_title_filter: &str, _offset: usize, _from_end: bool) -> Result<String, String> {
+    Err("Reading a window needs Windows.".into())
+}
+
+#[cfg(windows)]
 fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
     with_ui_automation(|automation| unsafe {
         let root = automation
@@ -1610,7 +2206,7 @@ fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
                 Ok(items) => items,
                 Err(_) => continue,
             };
-            for element_index in 0..descendants.Length().unwrap_or(0).min(700) {
+            for element_index in 0..descendants.Length().unwrap_or(0).min(3000) {
                 let Ok(element) = descendants.GetElement(element_index) else {
                     continue;
                 };
@@ -1723,7 +2319,7 @@ fn click_accessible_element(
             let Ok(descendants) = window.FindAll(TreeScope_Descendants, &condition) else {
                 continue;
             };
-            for element_index in 0..descendants.Length().unwrap_or(0).min(700) {
+            for element_index in 0..descendants.Length().unwrap_or(0).min(3000) {
                 let Ok(element) = descendants.GetElement(element_index) else {
                     continue;
                 };
@@ -1952,6 +2548,7 @@ fn perform_hotkey(args: &Value, state: &AgentState) -> Result<String, String> {
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| format!("Could not control the keyboard: {e}"))?;
     let mut pressed = Vec::new();
+    let _own_escape = OwnEscape::hold(keys.contains(&Key::Escape));
     let result: Result<(), String> = (|| {
         for key in &keys[..keys.len() - 1] {
             enigo
@@ -2354,6 +2951,9 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"run_shell","description":"Run a command in a persistent PowerShell session that keeps its working directory, variables, and environment between calls. Pass PowerShell code directly. A timeout discards the session. Set reset to true to start fresh before running the command. The user reviews each call unless Full access is active.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30},"reset":{"type":"boolean","default":false}},"required":["command"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"capture_screen","description":"Read a display, or only one app window when window_title is set. Prefer window_title when the task is about one app. Set text_only for text, labels or explicit coordinates to skip image processing when OCR succeeds. Omit it for visual layout, icons, or ambiguous controls. To read small text or tiny icons, set region to [x, y, width, height] in the preview coordinates of the full screenshot, or of that window's screenshot when window_title is also set: you get that area at full detail with a new capture_id, and clicks use the zoomed image coordinates.","parameters":{"type":"object","properties":{"monitor_id":{"type":"integer"},"window_title":{"type":"string"},"text_only":{"type":"boolean"},"region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"read_window","description":"Read ALL visible text and buttons of one app window directly, in reading order, with no screenshot and no clipboard. Pass part of the window title. Long windows come in pages: use offset to continue, or from_end true to read the newest text at the bottom, such as the latest chat message. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"offset":{"type":"integer"},"from_end":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"set_window_text","description":"Write text straight into a text box of another app window, with no clicking, no keystrokes and no clipboard, and optionally press its Send button. Pass part of the window title and the text. control_name is optional; use it to pick a text box by name (read_window lists them as [Edit]). submit true presses the Send button after writing. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"text":{"type":"string"},"control_name":{"type":"string"},"submit":{"type":"boolean"}},"required":["window_title","text"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window, such as Claude. Waits for the newest command block in that window (between a line ORBIT-RUN and a line ORBIT-END), runs it in PowerShell exactly as written, then writes a short result into that window's message box and sends it. Call it again for the next round. Never retype the commands yourself. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"move_mouse","description":"Move the mouse to preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_mouse","description":"Click at preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"]}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
@@ -2384,7 +2984,7 @@ fn relevant_tool_definitions(messages: &[Value]) -> Vec<Value> {
             "open_youtube" | "open_spotify" => music,
             "run_terminal" => true,
             "run_shell" => cfg!(windows),
-            "focus_app" | "list_elements" | "click_element" | "inspect_desktop" | "click_ui_element" => desktop && cfg!(windows),
+            "focus_app" | "list_elements" | "click_element" | "inspect_desktop" | "read_window" | "set_window_text" | "relay_round" | "click_ui_element" => desktop && cfg!(windows),
             "capture_screen" | "move_mouse" | "click_mouse" | "scroll_mouse" | "type_text" | "press_key" | "hotkey" => desktop,
             _ => true,
         }
@@ -2480,7 +3080,7 @@ async fn agent_chat_inner(
             .map_err(|_| "The model returned a malformed tool request.".to_string())?,
         _ => Vec::new(),
     };
-    let known = tool_definitions();
+    let known = tool_definitions(); let (message, content, calls) = recover_tool_call(message, content, calls, &known);
     for call in &calls {
         let provided = known.iter().any(|tool| {
             tool.pointer("/function/name").and_then(Value::as_str) == Some(call.function.name.as_str())
@@ -2717,6 +3317,9 @@ fn execute_agent_tool_inner(
         name.as_str(),
         "open_youtube" | "open_spotify" | "focus_app" | "list_elements" | "click_element"
             | "capture_screen"
+            | "relay_round"
+            | "set_window_text"
+            | "read_window"
             | "inspect_desktop"
             | "click_ui_element"
             | "move_mouse"
@@ -2877,6 +3480,9 @@ if ($exact.Count -eq 1) {{
                 .map_err(|_| "Could not prepare the screen capture.".into())
         }
         "inspect_desktop" => inspect_desktop_ui(args.get("window_title").and_then(Value::as_str)),
+        "relay_round" => relay_round(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(20), state),
+        "set_window_text" => set_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("text").and_then(Value::as_str).ok_or("Text is required.")?, args.get("submit").and_then(Value::as_bool).unwrap_or(false), state),
+        "read_window" => read_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize, args.get("from_end").and_then(Value::as_bool).unwrap_or(false)),
         "click_ui_element" => {
             let requested_name = args
                 .get("name")
@@ -3134,23 +3740,27 @@ pub fn run() {
             if let Some(main_window) = app.get_webview_window("main") {
                 set_orbit_window_icon(&main_window)?;
             }
-            let overlay = WebviewWindowBuilder::new(
-                app,
-                "mouse-activity-overlay",
-                WebviewUrl::App("mouse-overlay.html".into()),
-            )
-            .title("Orbit mouse activity")
-            .inner_size(800.0, 600.0)
-            .decorations(false)
-            .transparent(true)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .focused(false)
-            .focusable(false)
-            .visible(false)
-            .build()?;
-            overlay.set_ignore_cursor_events(true)?;
+            let monitor_count = Monitor::all().map(|screens| screens.len()).unwrap_or(1).max(1);
+            for index in 0..monitor_count {
+                let overlay = WebviewWindowBuilder::new(
+                    app,
+                    format!("{OVERLAY_PREFIX}{index}"),
+                    WebviewUrl::App("mouse-overlay.html".into()),
+                )
+                .title("Orbit mouse activity")
+                .inner_size(800.0, 600.0)
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false)
+                .focusable(false)
+                .visible(false)
+                .build()?;
+                overlay.set_ignore_cursor_events(true)?;
+            }
             #[cfg(windows)]
             start_stop_hotkey(
                 app.handle().clone(),
@@ -3160,8 +3770,9 @@ pub fn run() {
         })
         .manage(AgentState::default())
         .manage(MouseOverlayState::default())
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(tauri::generate_handler![take_relay_log, take_resume_flag, 
             app_build_info,
+            read_image_data_url,
             check_for_update,
             install_update,
             new_main_window,
@@ -3196,6 +3807,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::build_youtube_search_url;
+
+    #[test]
+    fn overlay_points_stay_on_their_own_monitor() {
+        let second = ((3440, 0), (1920u32, 1080u32));
+        assert_eq!(super::point_in_overlay((4400, 540), second.0, second.1), Some((0.5, 0.5)));
+        assert_eq!(super::point_in_overlay((100, 100), second.0, second.1), None);
+    }
 
     #[test]
     fn generation_settings_send_qwen_effort_and_optional_sampling() {
@@ -3348,3 +3966,134 @@ fn local_ai_error(e: &reqwest::Error) -> String {
 
 mod wait_tool;
 mod weather_tool;
+
+#[tauri::command]
+fn take_resume_flag() -> bool {
+    let path = std::env::temp_dir().join("orbit-resume.flag");
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < 1800);
+    std::fs::remove_file(&path).is_ok() && fresh
+}
+
+#[cfg(windows)]
+fn save_handoff(title_filter: &str, control_name: &str, state: &AgentState) -> Result<String, String> {
+    let ask = "Usage is almost out. Reply with only one code block, no nested fences. First line: # HANDOFF FILE. Last line: # END HANDOFF. Between them write a short handoff: goal, current state, git state, next steps, rules.";
+    set_window_text(title_filter, control_name, ask, true, state)?;
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_secs(7));
+        state.require_running_turn()?;
+        if let Some(doc) = copy_last_code_block(title_filter) {
+            let doc = doc.trim();
+            if doc.starts_with("# HANDOFF FILE") && doc.ends_with("# END HANDOFF") {
+                let path = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("orbit-handoff.md");
+                std::fs::write(&path, doc).map_err(|e| e.to_string())?;
+                return Ok(format!("USAGE LIMIT. Handoff saved to {}. ", path.display()));
+            }
+        }
+    }
+    Ok("USAGE LIMIT. No handoff reply arrived, nothing saved. ".into())
+}
+
+#[cfg(windows)]
+fn relay_read_only(block: &str) -> bool {
+    block.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).all(|line| {
+        let l = line.to_ascii_lowercase();
+        let chained = l.contains([';', '&', '|', '(', ')', '{', '}', '$', '`', '>', '<', '@']);
+        let risky = l.contains("--output") || l.contains("--ext-diff") || l.contains("--textconv") || l.contains("\\\\");
+        let words: Vec<&str> = l.split_whitespace().collect();
+        let known = match words.as_slice() {
+            ["git", "status" | "log", ..] => true,
+            [first, ..] => ["get-content", "select-string", "get-childitem", "get-item", "test-path", "get-date"].contains(first),
+            [] => false,
+        };
+        known && !chained && !risky
+    })
+}
+
+#[cfg(all(test, windows))]
+mod relay_read_only_tests {
+    #[test]
+    fn only_plain_reads_pass() {
+        assert!(super::relay_read_only("# note\ngit status\nGet-Content a.txt"));
+        for bad in ["git status; whoami", "git log --output=x", "Get-Content (whoami)", "whoami", "git status\rwhoami"] {
+            assert!(!super::relay_read_only(bad), "{bad}");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn relay_user_allows(block: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    if block.chars().count() > 1500 || block.lines().count() > 25 {
+        return false;
+    }
+    let script = r"Add-Type -AssemblyName System.Windows.Forms; if ([System.Windows.Forms.MessageBox]::Show($env:RELAY_TEXT,'Allow this relay command?','YesNo','Warning','Button2','DefaultDesktopOnly') -eq 'Yes') { exit 0 } else { exit 1 }";
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .env("RELAY_TEXT", block)
+        .creation_flags(0x0800_0000)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+static CLIP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static CLIP_ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+static RELAY_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[tauri::command]
+fn take_relay_log() -> Vec<String> {
+    std::mem::take(&mut *RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn parse_text_tool_call(content: &str, known: &[Value]) -> Option<(String, String)> {
+    let body = content.trim().strip_prefix("<tool_call>")?.strip_suffix("</tool_call>")?.trim();
+    let (name, mut rest) = body.strip_prefix("<function=")?.strip_suffix("</function>")?.split_once('>')?;
+    let tool = known.iter().find(|t| t.pointer("/function/name").and_then(Value::as_str) == Some(name))?;
+    let mut args = serde_json::Map::new();
+    while !rest.trim().is_empty() {
+        let (key, after) = rest.trim_start().strip_prefix("<parameter=")?.split_once('>')?;
+        let (value, tail) = after.split_once("</parameter>")?;
+        let kind = tool.pointer(&format!("/function/parameters/properties/{key}/type")).and_then(Value::as_str);
+        let parsed: Value = if kind == Some("string") {
+            Value::String(value.trim_matches(['\r', '\n']).to_string())
+        } else {
+            serde_json::from_str(value.trim()).ok()?
+        };
+        args.insert(key.to_string(), parsed);
+        rest = tail;
+    }
+    Some((name.to_string(), Value::Object(args).to_string()))
+}
+
+fn recover_tool_call(mut message: Value, content: String, calls: Vec<AgentToolCall>, known: &[Value]) -> (Value, String, Vec<AgentToolCall>) {
+    if calls.is_empty() {
+        if let Some((name, args)) = parse_text_tool_call(&content, known) {
+            let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+            let raw = json!([{"id": format!("text-{id}"), "type": "function", "function": {"name": name, "arguments": args}}]);
+            if let Ok(parsed) = serde_json::from_value::<Vec<AgentToolCall>>(raw.clone()) {
+                message["tool_calls"] = raw;
+                message["content"] = json!("");
+                return (message, String::new(), parsed);
+            }
+        }
+    }
+    (message, content, calls)
+}
+
+#[cfg(test)]
+mod text_tool_call_tests {
+    #[test]
+    fn only_a_whole_reply_counts() {
+        let known = vec![serde_json::json!({"function": {"name": "computer"}})];
+        let call = "<tool_call> <function=computer> <parameter=actions> [{\"kind\": \"Screenshot\"}] </parameter> </function> </tool_call>";
+        assert!(super::parse_text_tool_call(call, &known).is_some());
+        assert!(super::parse_text_tool_call(&format!("Example: {call}"), &known).is_none());
+        assert!(super::parse_text_tool_call(call, &[]).is_none());
+    }
+}

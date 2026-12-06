@@ -27,3 +27,4 @@ outputs/
 *.pfx
 *.p12
 *.key
+restart-result.txt
