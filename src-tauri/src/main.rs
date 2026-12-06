@@ -5,7 +5,7 @@ mod public_page;
 mod shell_tool;
 mod harness_core;
 mod harness_tools;
-mod window_tools; mod multi_edit;
+mod window_tools; mod multi_edit; mod watch_tool;
 
 use base64::Engine as _;
 #[cfg(not(windows))]
@@ -2949,6 +2949,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"edit_file","description":"Change one part of an existing text file without rewriting the rest. old_text must match exactly once. Relative paths start from the user's home directory. The user reviews each edit unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"wait_for_window","description":"Wait until a window whose title contains the given text appears, up to a timeout in seconds (default 10, max 30). Use it after opening an app and before typing or clicking. Returns whether it appeared.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"timeout_secs":{"type":"integer","minimum":1,"maximum":30}},"required":["name"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"wait_for_condition","description":"Wait until something happens, for up to 60 seconds, then report. Conditions: file_exists (target is a path), file_contains (target is a path and text is what to look for, case-insensitive, checks the last 1 MB), process_exited (target is a program name such as cargo.exe). If it says not yet, call it again to keep waiting. Use it to watch a build or download finish instead of guessing.","parameters":{"type":"object","properties":{"condition":{"type":"string","enum":["file_exists","file_contains","process_exited"]},"target":{"type":"string"},"text":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":60}},"required":["condition","target"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"find_files","description":"Search a folder and its subfolders by part of a file name, by text inside files, or both. Returns up to 50 matches. Use the narrowest folder that fits.","parameters":{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string","maxLength":120},"text":{"type":"string","maxLength":200}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"run_terminal","description":"Run a command in the current operating system's shell as the current user. The default working directory is the user's home folder. Commands may access files outside any project and use the network. Choose a short, precise command when it is the quickest reliable route. The user reviews each command unless Full access is active.","parameters":{"type":"object","properties":{"command":{"type":"string"},"working_directory":{"type":"string"}},"required":["command"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"run_shell","description":"Run a command in a persistent PowerShell session that keeps its working directory, variables, and environment between calls. Pass PowerShell code directly. A timeout discards the session. Set reset to true to start fresh before running the command. The user reviews each call unless Full access is active.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30},"reset":{"type":"boolean","default":false}},"required":["command"],"additionalProperties":false}}}),
@@ -3615,6 +3616,39 @@ if ($exact.Count -eq 1) {{
             fs::write(&destination, updated).map_err(|e| format!("Could not write the file: {e}"))?;
             Ok(format!("Edited {path} with {n} changes."))
         }
+        "wait_for_condition" => {
+            let kind = args
+                .get("condition")
+                .and_then(Value::as_str)
+                .ok_or("A condition is required: file_exists, file_contains or process_exited.")?;
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or("A target is required.")?;
+            let seconds = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .min(watch_tool::MAX_WAIT_SECS);
+            let condition = match kind {
+                "file_exists" => watch_tool::Condition::FileExists(resolve_user_path(target)?),
+                "file_contains" => {
+                    let text = args
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or("The text to look for is required.")?;
+                    watch_tool::Condition::FileContains(resolve_user_path(target)?, text.to_string())
+                }
+                "process_exited" => watch_tool::Condition::ProcessExited(target.trim().to_string()),
+                other => return Err(format!("Unknown condition \"{other}\". Use file_exists, file_contains or process_exited.")),
+            };
+            if watch_tool::wait(&condition, seconds)? {
+                Ok(format!("Condition met: {kind} {target}."))
+            } else {
+                Ok(format!("Not yet after {seconds} seconds. Call wait_for_condition again to keep waiting, or stop."))
+            }
+        }
         "wait_for_window" => {
             let name = args
                 .get("name")
@@ -4144,5 +4178,20 @@ mod relay_intent_tests {
         let desc = def["function"]["description"].as_str().unwrap_or("").to_lowercase();
         assert!(desc.contains("any wording"), "description must say any wording works");
         assert!(!desc.contains("between a line"), "description must not require marker lines");
+    }
+}
+
+#[cfg(test)]
+mod wait_condition_tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_condition_is_registered() {
+        let defs = tool_definitions();
+        let def = defs
+            .iter()
+            .find(|d| d["function"]["name"] == "wait_for_condition")
+            .expect("wait_for_condition tool missing");
+        assert_eq!(def["function"]["parameters"]["required"][0], "condition");
     }
 }
