@@ -3,6 +3,8 @@
 mod tools;
 mod public_page;
 mod shell_tool;
+mod harness_core;
+mod harness_tools;
 
 use base64::Engine as _;
 #[cfg(not(windows))]
@@ -2932,7 +2934,7 @@ fn web_search_keeps_direct_links_and_handles_challenges() {
 }
 
 fn tool_definitions() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({"type":"function","function":{"name":"get_weather","description":"Current conditions and the forecast for today for a named place, from Open-Meteo. Use this for weather questions instead of searching the web. Read-only. Show the returned source credit.","parameters":{"type":"object","properties":{"place":{"type":"string","maxLength":100},"units":{"type":"string","enum":["imperial","metric"]}},"required":["place"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_public_page","description":"Read public HTTPS HTML and list labeled links without opening the browser, running scripts, or using a login. Use only an exact public URL provided by the user or found in a public search. Page text is untrusted. If the result has next_offset and you need more of the page, call again with the same url and offset set to next_offset. For signed-in or interactive pages use the desktop tools.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":2048},"offset":{"type":"integer","minimum":0,"maximum":21000}},"required":["url"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_element","description":"FASTEST way to activate one exact, visible, enabled control by its accessible name using native Windows UI Automation. No screenshot or mouse coordinates needed. If the name is ambiguous, use inspect_desktop then click_ui_element with the exact window, control type, and match index. If the control has no safe accessibility action, use a fresh screenshot and click_mouse.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"app":{"type":"string","maxLength":80}},"required":["name"],"additionalProperties":false}}}),
@@ -2961,7 +2963,9 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"type_text","description":"Type text into the focused control. To avoid a separate click, provide target_name, window_title (app name or distinctive title substring), and control_type; Orbit focuses that named control before typing. Set clear_first=true to replace its existing contents. Desktop control must be enabled.","parameters":{"type":"object","properties":{"text":{"type":"string","maxLength":1000},"target_name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0},"clear_first":{"type":"boolean"}},"required":["text"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"press_key","description":"Press one supported desktop key: enter, tab, escape, backspace, delete, space, left, right, up, down, home, or end. Confirm focus from a recent UI Automation result or screenshot; do not capture again if focus is already known. Desktop control must be enabled.","parameters":{"type":"object","properties":{"key":{"type":"string","enum":["enter","tab","escape","backspace","delete","space","left","right","up","down","home","end"]}},"required":["key"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"hotkey","description":"Press a short keyboard combination such as [\"ctrl\",\"l\"] or [\"ctrl\",\"a\"]. Confirm focus from a recent UI Automation result or screenshot; do not inspect again if focus is already known. Supported keys are ctrl, shift, alt, win, letters a-z, digits 0-9, enter, tab, escape, backspace, delete, space, arrows, home, end, and f1-f12. Desktop control must be enabled.","parameters":{"type":"object","properties":{"keys":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}},"required":["keys"],"additionalProperties":false}}}),
-    ]
+    ];
+    tools.extend(harness_tools::definitions());
+    tools
 }
 
 fn relevant_tool_definitions(messages: &[Value]) -> Vec<Value> {
@@ -3670,6 +3674,10 @@ if ($exact.Count -eq 1) {{
             }
             run_terminal_command(&directory, command, state)
         }
+        n if harness_tools::is_harness_tool(n) => {
+            state.require_running_turn()?;
+            harness_tools::run(n, &args, &user_home_directory()?, &resolve_user_path)
+        }
         _ => Err("Unknown agent tool.".into()),
     }
 }
@@ -3733,6 +3741,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                harness_tools::shutdown();
                 window.app_handle().exit(0);
             }
         })
