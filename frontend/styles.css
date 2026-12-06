@@ -620,6 +620,8 @@ html body .msg-actions{align-items:center;min-height:24px}html body .msg-actions
 /* orbit-dot-align2 */
 .connection{display:flex;align-items:center;gap:6px;padding-left:5px}.connection .dot{flex:none;width:7px;height:7px;margin:0 3.5px}.connection-action{gap:6px;padding-left:5px}.connection-action i{flex:none;width:14px;height:14px;display:grid;place-items:center;font-size:14px;font-style:normal;line-height:1;text-align:center}
 
-.bubble.clamped{max-height:260px;overflow:hidden;-webkit-mask-image:linear-gradient(#000 65%,transparent);mask-image:linear-gradient(#000 65%,transparent)}
-.bubble-toggle{background:none;border:0;color:inherit;opacity:.7;cursor:pointer;font-size:12px;padding:4px 2px;text-align:left}
+.bubble.clamped{max-height:260px;overflow:hidden;-webkit-mask-image:linear-gradient(#000 55%,transparent 95%);mask-image:linear-gradient(#000 55%,transparent 95%)}
+.bubble-toggle{display:block;width:fit-content;align-self:center;margin:10px auto 6px;padding:7px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.2);background:#1b1d24;color:#eceef4;font-size:12.5px;font-weight:600;line-height:1;cursor:pointer;opacity:1;box-shadow:0 2px 8px rgba(0,0,0,.35)}
 .bubble-toggle:hover{opacity:1}
+.bubble.clamped + .bubble-toggle{position:relative;z-index:1;margin:-40px auto 10px}
+#messages .msg.assistant{width:100%;max-width:min(100%,780px)}
