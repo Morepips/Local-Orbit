@@ -5,7 +5,7 @@ mod public_page;
 mod shell_tool;
 mod harness_core;
 mod harness_tools;
-mod window_tools;
+mod window_tools; mod multi_edit;
 
 use base64::Engine as _;
 #[cfg(not(windows))]
@@ -2965,7 +2965,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"press_key","description":"Press one supported desktop key: enter, tab, escape, backspace, delete, space, left, right, up, down, home, or end. Confirm focus from a recent UI Automation result or screenshot; do not capture again if focus is already known. Desktop control must be enabled.","parameters":{"type":"object","properties":{"key":{"type":"string","enum":["enter","tab","escape","backspace","delete","space","left","right","up","down","home","end"]}},"required":["key"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"hotkey","description":"Press a short keyboard combination such as [\"ctrl\",\"l\"] or [\"ctrl\",\"a\"]. Confirm focus from a recent UI Automation result or screenshot; do not inspect again if focus is already known. Supported keys are ctrl, shift, alt, win, letters a-z, digits 0-9, enter, tab, escape, backspace, delete, space, arrows, home, end, and f1-f12. Desktop control must be enabled.","parameters":{"type":"object","properties":{"keys":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}},"required":["keys"],"additionalProperties":false}}}),
     ];
-    tools.extend(harness_tools::definitions()); tools.extend(window_tools::definitions());
+    tools.extend(harness_tools::definitions()); tools.extend(window_tools::definitions()); tools.extend(multi_edit::definitions());
     tools
 }
 
@@ -3603,6 +3603,17 @@ if ($exact.Count -eq 1) {{
             fs::write(&destination, updated)
                 .map_err(|e| format!("Could not write the file: {e}"))?;
             Ok(format!("Edited {path}."))
+        }
+        "multi_edit" => {
+            let path = args.get("path").and_then(Value::as_str).ok_or("path is required.")?;
+            let destination = resolve_write_destination(path)?;
+            if fs::metadata(&destination).map_err(|e| format!("Could not inspect file: {e}"))?.len() > MAX_FILE_BYTES { return Err("Only text files smaller than 512 KB can be edited.".into()); }
+            let content = fs::read_to_string(&destination).map_err(|e| format!("Could not read this UTF-8 text file: {e}"))?;
+            let (updated, n) = multi_edit::apply(&content, args.get("edits"))?;
+            if updated.len() as u64 > MAX_FILE_BYTES { return Err("File writes are limited to 512 KB.".into()); }
+            state.require_running_turn()?;
+            fs::write(&destination, updated).map_err(|e| format!("Could not write the file: {e}"))?;
+            Ok(format!("Edited {path} with {n} changes."))
         }
         "wait_for_window" => {
             let name = args
