@@ -2003,7 +2003,7 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
                 std::thread::sleep(Duration::from_secs(8)); state.require_running_turn()?; let (_, again) = window_page_text(title_filter)?; if relay_blocks(&again).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)).as_ref() == Some(&newest) { break newest; }
             }
         if Instant::now() >= deadline {
-            return Ok("No new ORBIT-RUN block appeared. The other side may still be writing; call relay_round again, or stop if this keeps happening.".into());
+            return Ok("No new command appeared in that window. The other side may still be writing; call relay_round again, or stop if this keeps happening.".into());
         }
         std::thread::sleep(Duration::from_millis(1500));
     };
@@ -2956,7 +2956,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_window","description":"Read ALL visible text and buttons of one app window directly, in reading order, with no screenshot and no clipboard. Pass part of the window title. Long windows come in pages: use offset to continue, or from_end true to read the newest text at the bottom, such as the latest chat message. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"offset":{"type":"integer"},"from_end":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"set_window_text","description":"Write text straight into a text box of another app window, with no clicking, no keystrokes and no clipboard, and optionally press its Send button. Pass part of the window title and the text. control_name is optional; use it to pick a text box by name (read_window lists them as [Edit]). submit true presses the Send button after writing. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"text":{"type":"string"},"control_name":{"type":"string"},"submit":{"type":"boolean"}},"required":["window_title","text"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window, such as Claude. Waits for the newest command block in that window (between a line ORBIT-RUN and a line ORBIT-END), runs it in PowerShell exactly as written, then writes a short result into that window's message box and sends it. Call it again for the next round. Never retype the commands yourself. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"}},"required":["window_title"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window, such as Claude. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Reads the newest command in that window (the last code block, or a block between its start and end marker lines), runs it in PowerShell exactly as written, then writes a short result into that window's message box and sends it. Call it again for the next round. Never retype the commands yourself. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"move_mouse","description":"Move the mouse to preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_mouse","description":"Click at preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"]}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
@@ -4116,5 +4116,18 @@ mod text_tool_call_tests {
         assert!(super::parse_text_tool_call(call, &known).is_some());
         assert!(super::parse_text_tool_call(&format!("Example: {call}"), &known).is_none());
         assert!(super::parse_text_tool_call(call, &[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod relay_intent_tests {
+    use super::*;
+    #[test]
+    fn relay_round_description_needs_no_marker_word() {
+        let defs = tool_definitions();
+        let def = defs.iter().find(|d| d["function"]["name"] == "relay_round").expect("relay_round tool missing");
+        let desc = def["function"]["description"].as_str().unwrap_or("").to_lowercase();
+        assert!(desc.contains("any wording"), "description must say any wording works");
+        assert!(!desc.contains("between a line"), "description must not require marker lines");
     }
 }
