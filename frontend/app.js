@@ -1368,7 +1368,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         continue;
       }
       const fingerprint = call.function.name + JSON.stringify(Object.entries(args).sort(([a], [b]) => a.localeCompare(b)));
-      if (failedCalls.has(fingerprint) || (terminalFailed && isShellTool(call.function.name))) {
+      if (call.function.name !== 'wait_for_condition' && (failedCalls.has(fingerprint) || (terminalFailed && isShellTool(call.function.name)))) {
         const reason = failedCalls.has(fingerprint)
           ? 'This same action already failed. Use its error to choose a different approach.'
           : 'A command in this batch failed. Inspect its result before running another command.';
@@ -1423,7 +1423,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         } catch { /* Only structured same-site links can authorize a fetch. */ }
       }
       if (!previousToolSucceeded) {
-        failedCalls.add(fingerprint);
+        if (call.function.name !== 'wait_for_condition') failedCalls.add(fingerprint);
         if (decision.approved && isShellTool(call.function.name)) failedShellCommands.add(fingerprint);
         if (isShellTool(call.function.name)) terminalFailed = true;
       }
