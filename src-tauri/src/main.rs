@@ -3119,6 +3119,25 @@ fn agent_home_directory() -> Result<String, String> {
     Ok(user_home_directory()?.to_string_lossy().into_owned())
 }
 
+fn resolve_wait_path(value: &str) -> Result<PathBuf, String> {
+    let candidate = Path::new(value.trim());
+    if value.trim().is_empty() {
+        return Err("Provide a file or folder path.".into());
+    }
+    if !candidate.is_absolute()
+        && candidate
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+    {
+        return Err("Use a full absolute path or a path relative to your home folder.".into());
+    }
+    if candidate.is_absolute() {
+        Ok(candidate.to_path_buf())
+    } else {
+        Ok(user_home_directory()?.join(candidate))
+    }
+}
+
 fn resolve_user_path(value: &str) -> Result<PathBuf, String> {
     let candidate = Path::new(value.trim());
     if value.trim().is_empty() {
@@ -3632,13 +3651,13 @@ if ($exact.Count -eq 1) {{
                 .unwrap_or(30)
                 .min(watch_tool::MAX_WAIT_SECS);
             let condition = match kind {
-                "file_exists" => watch_tool::Condition::FileExists(resolve_user_path(target)?),
+                "file_exists" => watch_tool::Condition::FileExists(resolve_wait_path(target)?),
                 "file_contains" => {
                     let text = args
                         .get("text")
                         .and_then(Value::as_str)
                         .ok_or("The text to look for is required.")?;
-                    watch_tool::Condition::FileContains(resolve_user_path(target)?, text.to_string())
+                    watch_tool::Condition::FileContains(resolve_wait_path(target)?, text.to_string())
                 }
                 "process_exited" => watch_tool::Condition::ProcessExited(target.trim().to_string()),
                 other => return Err(format!("Unknown condition \"{other}\". Use file_exists, file_contains or process_exited.")),
