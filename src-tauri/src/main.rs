@@ -1971,7 +1971,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
         }
         std::thread::sleep(Duration::from_millis(1500));
     };
-    if !run { return Ok(format!("NOT RUN YET. End of that window:\n{}\n\nNewest command:\n{block}\n\nIf the message wants this run now, call relay_round with run=true. If it asks the user something, says wait, or the command is for later, do not run it; tell the user.", last_chars(&page, 2000))); } if !run { return Ok(format!("NOT RUN YET. End of that window:\n{}\n\nNewest command:\n{block}\n\nIf the message wants this run now, call relay_round with run=true. If it asks the user something, says wait, or the command is for later, do not run it; tell the user.", last_chars(&page, 2000))); } *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay read: {}", block.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
+    if !run { return Ok(format!("NOT RUN YET. End of that window:\n{}\n\nNewest command:\n{block}\n\nIf the message wants this run now, call relay_round with run=true. If it asks the user something, says wait, or the command is for later, do not run it; tell the user.", last_chars(&page, 2000))); } { let tail = last_chars(&page, 600).to_lowercase(); if tail.contains('?') || ["do you want", "would you like", "reply with", "tell me", "let me know", "wait for"].iter().any(|p| tail.contains(p)) { return Ok(format!("NOT RUN, THE OTHER WINDOW IS ASKING THE USER SOMETHING. End of that window:\n{}\n\nDo not run anything. Tell the user what it asks and wait for their answer.", last_chars(&page, 2000))); } } *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay read: {}", block.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
 
     let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); state.require_running_turn()?; let message = if let Some(word) = if full { None } else { if relay_read_only(&block) || relay_user_allows(&block) { None } else { Some("a command the user did not allow, or one too long to show".to_string()) } } {
         format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")
@@ -2006,7 +2006,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
 }
 
 #[cfg(not(windows))]
-fn relay_round(_title_filter: &str, _control_name: &str, _wait_secs: u64, _run: bool, _run: bool, _state: &AgentState) -> Result<String, String> {
+fn relay_round(_title_filter: &str, _control_name: &str, _wait_secs: u64, _run: bool, _state: &AgentState) -> Result<String, String> {
     Err("The relay needs Windows.".into())
 }
 
