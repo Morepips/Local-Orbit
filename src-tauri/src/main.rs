@@ -1945,6 +1945,19 @@ fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load
     if block.is_empty() { None } else { Some(block) }
 }
 
+/// Keeps the end of long output, where errors and exit codes are.
+fn last_chars(text: &str, max: usize) -> String {
+    let skip = text.chars().count().saturating_sub(max);
+    text.chars().skip(skip).collect()
+}
+
+/// True when a round's reply means the relay must stop looping.
+fn relay_finished(out: &str) -> bool {
+    ["USAGE LIMIT", "The other window said ORBIT-DONE", "The user said No"]
+        .iter()
+        .any(|start| out.starts_with(start))
+}
+
 #[cfg(windows)]
 fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, state: &AgentState) -> Result<String, String> {
     let mut rounds = 0u32;
@@ -1953,7 +1966,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, state: &A
     loop {
         state.require_running_turn()?;
         let out = relay_round_once(title_filter, control_name, wait_secs, state)?;
-        if out.starts_with("USAGE LIMIT") || out.contains("ORBIT_DONE") {
+        if relay_finished(&out) {
             return Ok(out);
         }
         if out.starts_with("No new") {
@@ -2018,14 +2031,12 @@ fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, stat
         };
         let lines: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
         let keep = lines.len().saturating_sub(120);
-        let mut tail = lines[keep..]
+        let tail = lines[keep..]
             .iter()
             .map(|line| line.chars().take(400).collect::<String>())
             .collect::<Vec<_>>()
             .join(" | ");
-        if tail.chars().count() > 6000 {
-            tail = tail.chars().take(6000).collect();
-        }
+        let tail = last_chars(&tail, 3500);
         format!("Orbit relay result: {tail}")
     }
     .replace("ORBIT-", "ORBIT_");
@@ -4212,5 +4223,27 @@ mod wait_condition_tests {
             .find(|d| d["function"]["name"] == "wait_for_condition")
             .expect("wait_for_condition tool missing");
         assert_eq!(def["function"]["parameters"]["required"][0], "condition");
+    }
+}
+
+#[cfg(test)]
+mod relay_output_tests {
+    use super::{last_chars, relay_finished};
+
+    #[test]
+    fn long_output_keeps_the_end() {
+        let long = format!("{}Exit code: 1", "x".repeat(5000));
+        let cut = last_chars(&long, 3500);
+        assert_eq!(cut.chars().count(), 3500);
+        assert!(cut.ends_with("Exit code: 1"));
+        assert_eq!(last_chars("short", 3500), "short");
+    }
+
+    #[test]
+    fn done_and_refusal_stop_the_loop() {
+        assert!(relay_finished("The other window said ORBIT-DONE. The relay is finished; stop here."));
+        assert!(relay_finished("The user said No to clipboard access."));
+        assert!(relay_finished("USAGE LIMIT. Handoff saved."));
+        assert!(!relay_finished("Ran a 20 character block."));
     }
 }
