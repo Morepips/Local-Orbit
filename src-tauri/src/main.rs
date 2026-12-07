@@ -1930,7 +1930,15 @@ fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load
     if block.is_empty() { None } else { Some(block) }
 }
 
-/// Keeps the end of long output, where errors and exit codes are.
+/// Which finished message a code block sits in. The same block after a reply with no blocks stays seen; a repeat in a new message is new.
+    #[allow(dead_code)]
+    fn relay_block_msg(text: &str) -> usize {
+        let (mut msgs, mut at) = (0usize, 0usize);
+        for l in text.lines() { match l.trim() { "Retry" => msgs += 1, "Copy to clipboard" | "ORBIT-END" => at = msgs, _ => {} } }
+        at
+    }
+
+    /// Keeps the end of long output, where errors and exit codes are.
 fn last_chars(text: &str, max: usize) -> String {
     let skip = text.chars().count().saturating_sub(max);
     text.chars().skip(skip).collect()
@@ -1959,24 +1967,24 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
             let note = save_handoff(title_filter, control_name, state)?; return Ok(note + &format!("USAGE LIMIT: the other window says \"{banner}\". Stop the relay now and run nothing else. In one sentence tell the user the limit and the reset time, and say a handoff summary is needed."));
         }
         let key = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut ran: Vec<String> = std::fs::read_to_string(std::env::temp_dir().join("orbit-ran.txt")).unwrap_or_default().split('\u{1}').map(key).collect();
+            let msgs = relay_block_msg(&text); let mut ran: Vec<String> = std::fs::read_to_string(std::env::temp_dir().join("orbit-ran.txt")).unwrap_or_default().split('\u{1}').map(key).collect();
             ran.extend(std::fs::read_to_string(std::env::temp_dir().join("orbit-last.txt")).ok().map(|s| key(&s)));
             ran.extend(LAST.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(key));
-            let unseen = |b: &String| !ran.contains(&key(b));
+            let unseen = |b: &String| !ran.contains(&format!("{}#{}", msgs, key(b)));
             if let Some(newest) = relay_blocks(&text).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)) {
                 std::thread::sleep(Duration::from_secs(8)); state.require_running_turn()?; let (_, again) = window_page_text(title_filter)?; if relay_blocks(&again).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)).as_ref() == Some(&newest) { break (newest, again); }
             }
         if Instant::now() >= deadline {
-            return Ok(format!("No new command. End of that window:\n{}\n\nIf it asks the user something or is finished, tell the user. If it is still writing, call relay_round again.", last_chars(&text, 2000)));
+            return Ok(format!("No new command. End of that window:\n{}\n\nNever run the other window's commands yourself with run_shell or any other tool. If it asks the user something or is finished, tell the user. If it is still writing, call relay_round again.", last_chars(&text, 2000)));
         }
         std::thread::sleep(Duration::from_millis(1500));
     };
-    if !run { return Ok(format!("NOT RUN YET. End of that window:\n{}\n\nNewest command:\n{block}\n\nIf the message wants this run now, call relay_round with run=true. If it asks the user something, says wait, or the command is for later, do not run it; tell the user.", last_chars(&page, 2000))); } { let tail = last_chars(&page, 600).to_lowercase(); if tail.contains('?') || ["do you want", "would you like", "reply with", "tell me", "let me know", "wait for"].iter().any(|p| tail.contains(p)) { return Ok(format!("NOT RUN, THE OTHER WINDOW IS ASKING THE USER SOMETHING. End of that window:\n{}\n\nDo not run anything. Tell the user what it asks and wait for their answer.", last_chars(&page, 2000))); } } *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay read: {}", block.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
+    if !run { return Ok(format!("NOT RUN YET. End of that window:\n{}\n\nNewest command:\n{block}\n\nIf the message wants this run now, call relay_round with run=true. If it asks the user something, says wait, or the command is for later, do not run it; tell the user.", last_chars(&page, 2000))); } { let tail = last_chars(&page, 600).to_lowercase(); if tail.contains('?') || ["do you want", "would you like", "reply with", "tell me", "let me know", "wait for"].iter().any(|p| tail.contains(p)) { return Ok(format!("NOT RUN, THE OTHER WINDOW IS ASKING THE USER SOMETHING. End of that window:\n{}\n\nDo not run anything. Tell the user what it asks and wait for their answer.", last_chars(&page, 2000))); } } *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay read: {}", block.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{}#{}\u{1}", relay_block_msg(&page), block.split_whitespace().collect::<Vec<_>>().join(" ")).as_bytes()); }
 
     let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); state.require_running_turn()?; let message = if let Some(word) = if full { None } else { if relay_read_only(&block) || relay_user_allows(&block) { None } else { Some("a command the user did not allow, or one too long to show".to_string()) } } {
         format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")
     } else {
-        let output = match shell_tool::run(&block, 90, false) {
+        let output = match shell_tool::run(&block, 240, false) {
             Ok(text) => text,
             Err(text) => text,
         };
@@ -2919,7 +2927,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_window","description":"Read ALL visible text and buttons of one app window directly, in reading order, with no screenshot and no clipboard. Pass part of the window title. Long windows come in pages: use offset to continue, or from_end true to read the newest text at the bottom, such as the latest chat message. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"offset":{"type":"integer"},"from_end":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"set_window_text","description":"Write text straight into a text box of another app window, with no clicking, no keystrokes and no clipboard, and optionally press its Send button. Pass part of the window title and the text. control_name is optional; use it to pick a text box by name (read_window lists them as [Edit]). submit true presses the Send button after writing. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"text":{"type":"string"},"control_name":{"type":"string"},"submit":{"type":"boolean"}},"required":["window_title","text"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window, such as Claude. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Call it first without run: it returns what the other window said and its newest command, and runs nothing. Read the whole message, then call with run=true only if that command is meant to be run now; the result is sent back there. Never retype the commands yourself. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"},"run":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window, such as Claude. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Call it first without run: it returns what the other window said and its newest command, and runs nothing. Read the whole message, then call with run=true only if that command is meant to be run now; the result is sent back there. Never retype the commands yourself, and never run them with run_shell. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"},"run":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"move_mouse","description":"Move the mouse to preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_mouse","description":"Click at preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"]}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
@@ -4135,6 +4143,11 @@ mod text_tool_call_tests {
 #[cfg(test)]
 mod relay_intent_tests {
     use super::*;
+    #[test]
+    fn relay_block_msg_counts_messages_before_the_block() {
+        assert_eq!(relay_block_msg("Copy to clipboard\nRetry\nCopy to clipboard\nRetry"), 1);
+        assert_eq!(relay_block_msg("Copy to clipboard\nRetry\nhello\nRetry"), 0);
+    }
     #[test]
     fn relay_round_description_needs_no_marker_word() {
         let defs = tool_definitions();
