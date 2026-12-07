@@ -2981,28 +2981,11 @@ fn tool_definitions() -> Vec<Value> {
     tools
 }
 
-fn relevant_tool_definitions(messages: &[Value]) -> Vec<Value> {
-    // Include a little recent context so injected recovery instructions do not
-    // accidentally hide the original request's desktop/music intent.
-    let request = messages.iter().rev().filter_map(|message| {
-        if message.get("role").and_then(Value::as_str) != Some("user") { return None; }
-        message.get("content").and_then(Value::as_str).map(str::to_owned)
-    }).take(4).collect::<Vec<_>>().join(" ").to_lowercase();
-    let desktop = ["gui", "desktop", "screen", "screenshot", "window", "mouse", "click", "keyboard", "browser", "website", "youtube", "spotify", "calendar", "button", "tab", "music", "song", "play", "watch", "settings", "setting", "theme", "appearance", "light mode", "dark mode", "color scheme", "launch app", "open app", "open ", "launch ", "start ", "focus ", "press key", "type into"]
-        .iter().any(|term| request.contains(term))
-        || request.contains("toggle")
-        || (request.contains("turn ") && (request.contains(" on") || request.contains(" off")));
-    let desktop = desktop || !["terminal", "powershell", "shell command"].iter().any(|term| request.contains(term));
-    let music = ["spotify", "youtube", "song", "music", "track", "play"]
-        .iter().any(|term| request.contains(term));
+fn relevant_tool_definitions(_messages: &[Value]) -> Vec<Value> {
+    // Every tool is offered; the model picks by meaning, not by keywords.
     tool_definitions().into_iter().filter(|tool| {
-        let name = tool.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-        match name {
-            "open_youtube" | "open_spotify" => music,
-            "run_terminal" => true,
-            "run_shell" => cfg!(windows),
-            "focus_app" | "list_elements" | "click_element" | "inspect_desktop" | "read_window" | "set_window_text" | "relay_round" | "click_ui_element" => desktop && cfg!(windows),
-            "capture_screen" | "move_mouse" | "click_mouse" | "scroll_mouse" | "type_text" | "press_key" | "hotkey" => desktop,
+        match tool.pointer("/function/name").and_then(Value::as_str).unwrap_or("") {
+            "run_shell" | "focus_app" | "list_elements" | "click_element" | "inspect_desktop" | "read_window" | "set_window_text" | "relay_round" | "click_ui_element" => cfg!(windows),
             _ => true,
         }
     }).collect()
