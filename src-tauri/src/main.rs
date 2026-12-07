@@ -1938,6 +1938,11 @@ fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load
         at
     }
 
+    /// True while the other window is still writing its reply.
+    fn relay_window_busy(text: &str) -> bool {
+        text.lines().map(str::trim).any(|l| matches!(l, "Stop response" | "[Button] Stop response" | "Claude is responding"))
+    }
+
     /// Keeps the end of long output, where errors and exit codes are.
 fn last_chars(text: &str, max: usize) -> String {
     let skip = text.chars().count().saturating_sub(max);
@@ -1967,11 +1972,11 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
             let note = save_handoff(title_filter, control_name, state)?; return Ok(note + &format!("USAGE LIMIT: the other window says \"{banner}\". Stop the relay now and run nothing else. In one sentence tell the user the limit and the reset time, and say a handoff summary is needed."));
         }
         let key = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-            let msgs = relay_block_msg(&text); let mut ran: Vec<String> = std::fs::read_to_string(std::env::temp_dir().join("orbit-ran.txt")).unwrap_or_default().split('\u{1}').map(key).collect();
+            let busy = relay_window_busy(&text); let msgs = relay_block_msg(&text); let mut ran: Vec<String> = std::fs::read_to_string(std::env::temp_dir().join("orbit-ran.txt")).unwrap_or_default().split('\u{1}').map(key).collect();
             ran.extend(std::fs::read_to_string(std::env::temp_dir().join("orbit-last.txt")).ok().map(|s| key(&s)));
             ran.extend(LAST.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(key));
             let unseen = |b: &String| !ran.contains(&format!("{}#{}", msgs, key(b)));
-            if let Some(newest) = relay_blocks(&text).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)) {
+            if busy { } else if let Some(newest) = relay_blocks(&text).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)) {
                 std::thread::sleep(Duration::from_secs(8)); state.require_running_turn()?; let (_, again) = window_page_text(title_filter)?; if relay_blocks(&again).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)).as_ref() == Some(&newest) { break (newest, again); }
             }
         if Instant::now() >= deadline {
@@ -4143,6 +4148,11 @@ mod text_tool_call_tests {
 #[cfg(test)]
 mod relay_intent_tests {
     use super::*;
+    #[test]
+    fn relay_window_busy_sees_the_stop_button() {
+        assert!(relay_window_busy("hi\n[Button] Stop response\nx"));
+        assert!(!relay_window_busy("press the Stop response button to stop"));
+    }
     #[test]
     fn relay_block_msg_counts_messages_before_the_block() {
         assert_eq!(relay_block_msg("Copy to clipboard\nRetry\nCopy to clipboard\nRetry"), 1);
