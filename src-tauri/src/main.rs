@@ -1961,7 +1961,7 @@ fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load
 
     /// True while the other window is still writing its reply.
     fn relay_window_busy(text: &str) -> bool {
-        text.lines().map(str::trim).any(|l| matches!(l, "Stop response" | "[Button] Stop response" | "Claude is responding"))
+        let all: Vec<&str> = text.lines().map(str::trim).collect(); let from = all.len().saturating_sub(12); all[from..].iter().any(|l| matches!(*l, "Stop response" | "[Button] Stop response" | "Claude is responding"))
     }
 
     /// Keeps the end of long output, where errors and exit codes are.
@@ -4181,7 +4181,7 @@ mod relay_intent_tests {
     #[test]
     fn relay_window_busy_sees_the_stop_button() {
         assert!(relay_window_busy("hi\n[Button] Stop response\nx"));
-        assert!(!relay_window_busy("press the Stop response button to stop"));
+        assert!(!relay_window_busy("press the Stop response button to stop")); assert!(!relay_window_busy(&format!("Stop response\n{}", "x\n".repeat(20)))); assert!(relay_window_busy(&format!("{}Claude is responding", "x\n".repeat(20))));
     }
     #[test]
     fn relay_block_msg_counts_messages_before_the_block() {
