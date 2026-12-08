@@ -2012,7 +2012,7 @@ fn copy_code_blocks(title_filter: &str) -> Vec<String> {
     if !CLIP_OK.load(std::sync::atomic::Ordering::SeqCst) { return Vec::new(); }
     let out = std::env::temp_dir().join("orbit-copy-all.txt");
     let _ = std::fs::write(&out, "");
-    let script = r#"Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; $old=Get-Clipboard -Raw; $w=[Windows.Automation.AutomationElement]::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '*TITLE*' } | Select-Object -First 1; if(-not $w){exit}; $all=@($w.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition)); $anchor=$all | Where-Object { $_.Current.Name -like 'Orbit relay result*' } | Select-Object -Last 1; $b=@($all | Where-Object { $_.Current.Name -eq 'Copy to clipboard' }); if($anchor){ $top=$anchor.Current.BoundingRectangle.Top; $b=@($b | Where-Object { $_.Current.BoundingRectangle.Top -gt $top }) } else { $b=@($b | Select-Object -Last 6) }; $r=@(); foreach($x in $b){ $x.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 400; $r += (Get-Clipboard -Raw) }; if($old){ Set-Clipboard -Value $old }; [IO.File]::WriteAllText('OUTFILE',[string]::Join([string][char]10+'<<<ORBIT_SPLIT>>>'+[char]10,$r))"#
+    let script = r#"Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; $old=Get-Clipboard -Raw; $w=[Windows.Automation.AutomationElement]::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '*TITLE*' } | Select-Object -First 1; if(-not $w){exit}; $all=@($w.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition)); $anchor=$all | Where-Object { $_.Current.Name -match '^Orbit relay result: \[1 of' } | Select-Object -Last 1; $b=@($all | Where-Object { $_.Current.Name -eq 'Copy to clipboard' }); if($anchor){ $top=$anchor.Current.BoundingRectangle.Top; $b=@($b | Where-Object { $_.Current.BoundingRectangle.Top -gt $top }) } else { $b=@($b | Select-Object -Last 6) }; $r=@(); foreach($x in $b){ $x.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 400; $r += (Get-Clipboard -Raw) }; if($old){ Set-Clipboard -Value $old }; [IO.File]::WriteAllText('OUTFILE',[string]::Join([string][char]10+'<<<ORBIT_SPLIT>>>'+[char]10,$r))"#
         .replace("TITLE", &title_filter.replace('\'', ""))
         .replace("OUTFILE", &out.to_string_lossy());
     let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).creation_flags(0x0800_0000).status();
@@ -2046,7 +2046,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
                 return Ok(format!("The other window is asking the user something. Nothing ran.\n{}", last_chars(&text, 1200)));
             }
             // Only the newest reply counts: everything after the last relay result.
-            let fresh = text.rfind("Orbit relay result").map_or(text.as_str(), |i| &text[i..]);
+            let fresh = text.rfind("Orbit relay result: [1 of").map_or(text.as_str(), |i| &text[i..]);
             let mut blocks = relay_blocks(fresh);
             if blocks.is_empty() {
                 CLIP_OK.store(relay_full_access(state) || *CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your text clipboard to read code blocks?")), std::sync::atomic::Ordering::SeqCst);
