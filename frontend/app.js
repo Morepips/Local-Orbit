@@ -165,7 +165,7 @@ const assistantGuidance = 'Follow the user’s latest request, including its sco
 const starterSkills = [
   { name: 'Desktop recovery', instructions: 'Inspect the requested window first. Use an exact named control when it is unique, or take a fresh screenshot when the control has no accessible name. Recheck the target after a focus or layout change. Verify the visible result before reporting success.', active: true },
   { name: 'Clipboard command runner', instructions: 'Use the clipboard tool only when the user asks to read or run clipboard content. Read the exact text and explain what it would do before running it. Ask before changes, downloads, installs, or sending data. Copy the output back only if asked.', active: true },
-  { name: 'Chat relay', instructions: 'Use relay_round only for a user-requested relay. Target the named window and preview its command before requesting execution through the same tool. Stop on cancellation, a usage limit, a question for the user, or completion of the requested round. Keep relay commands out of other tools.', active: true },
+  { name: 'Chat relay', instructions: 'Use relay_round only for a user-requested relay. Target the named window and preview first: the preview lists every new command in order. Run them through the same tool only when the whole list is meant to run now, and never retype them or use another tool. Results come back as one numbered report; read any failure before the next round. Stop on cancellation, a usage limit, a question for the user, or completion of the requested round.', active: true },
   { name: 'Focused task completion', instructions: 'Identify the deliverable and any explicit limits. For a simple request, do the work directly. For a multistep request, resolve dependencies first and check each requested part before you finish. Report the result, the verification, and anything still pending.', active: true },
   { name: 'Careful file edits', instructions: 'Read the relevant file before editing. Keep the user’s unrelated changes, reuse the project’s conventions, and verify through the normal entry point or the smallest relevant check. Report the files changed and any behavior you could not test.', active: true },
   { name: 'Troubleshooting', instructions: 'Start with the exact error or symptom. Run the smallest read-only check that distinguishes likely causes, then make one reversible fix and retry the original action. If the same failure returns, change the approach or report the specific blocker.', active: true },
@@ -197,26 +197,69 @@ const legacyDesktopRecoverySkills = [
   'Work like a capable visual desktop assistant. Choose the fastest reliable method: use a direct OS/app command when it is simpler and precise; read accessible control text when available; otherwise capture the screen, understand the image, and use visible controls with mouse and keyboard. Use native UI Automation only when available. The app maps screenshot preview pixels to physical display pixels. Keep the mouse overlay visible during pointer actions, use fresh screen information for coordinates, and inspect the result only when the next step depends on it. Do not repeat a failed action unchanged.',
 ];
 const updatedDesktopRecoverySkill = starterSkills[0].instructions;
-let learning = { memoryEnabled: false, memory: '', skills: starterSkills.map((skill) => ({ ...skill })) };
+let learning = { memoryEnabled: false, memory: '', skills: starterSkills.map((skill) => ({ ...skill })), removed: [], shipped: {} };
 
+const legacyStarterSkills = {
+  'Chat relay': ['Use relay_round only for a user-requested relay. Target the named window and preview its command before requesting execution through the same tool. Stop on cancellation, a usage limit, a question for the user, or completion of the requested round. Keep relay commands out of other tools.'],
+};
+function starterByName(name) { return starterSkills.find((skill) => skill.name === name); }
+function mergeStarterSkills(saved, skills) {
+  const removed = Array.isArray(saved.removed) ? saved.removed.filter((name) => typeof name === 'string').slice(0, 30) : [];
+  const shipped = saved.shipped && typeof saved.shipped === 'object' ? saved.shipped : {};
+  const merged = skills.map((skill) => {
+    const base = starterByName(skill.name);
+    if (!base || skill.instructions === base.instructions) return skill;
+    const untouched = shipped[skill.name] === skill.instructions || (legacyStarterSkills[skill.name] || []).includes(skill.instructions);
+    return untouched ? { ...skill, instructions: base.instructions } : skill;
+  });
+  for (const base of starterSkills) {
+    if (merged.length >= 30) break;
+    if (!merged.some((skill) => skill.name === base.name) && !removed.includes(base.name)) merged.push({ ...base });
+  }
+  const nextShipped = {};
+  for (const skill of merged) { const base = starterByName(skill.name); if (base && skill.instructions === base.instructions) nextShipped[skill.name] = base.instructions; }
+  return { skills: merged, removed, shipped: nextShipped };
+}
 function loadLearning() {
   try {
     const saved = JSON.parse(localStorage.getItem(LEARNING_KEY) || '{}');
-    const skills = Array.isArray(saved.skills)
+    let skills = Array.isArray(saved.skills)
       ? saved.skills.filter((s) => s && typeof s.name === 'string' && typeof s.instructions === 'string').slice(0, 30).map((s) => ({ name: s.name.slice(0, 60), instructions: s.instructions.slice(0, 6000), active: s.active === true }))
       : starterSkills.map((skill) => ({ ...skill }));
+    const merged = mergeStarterSkills(saved, skills);
+    skills = merged.skills;
     learning = {
       memoryEnabled: saved.memoryEnabled === true,
       memory: typeof saved.memory === 'string' ? saved.memory.slice(0, 6000) : '',
       skills: skills.map((skill) => skill.name === 'Desktop recovery' && legacyDesktopRecoverySkills.includes(skill.instructions)
         ? { ...skill, instructions: updatedDesktopRecoverySkill }
         : skill),
+      removed: merged.removed,
+      shipped: merged.shipped,
     };
-  } catch { learning = { memoryEnabled: false, memory: '', skills: starterSkills.map((skill) => ({ ...skill })) }; }
+    try { localStorage.setItem(LEARNING_KEY, JSON.stringify(learning)); } catch {}
+  } catch { learning = { memoryEnabled: false, memory: '', skills: starterSkills.map((skill) => ({ ...skill })), removed: [], shipped: {} }; }
   $('memoryEnabled').setAttribute('aria-checked', String(learning.memoryEnabled)); $('memoryText').value = learning.memory; renderSkills();
 }
 function persistLearning() { try { localStorage.setItem(LEARNING_KEY, JSON.stringify(learning)); toast('Skills and memory saved on this device'); } catch { toast('Could not save skills and memory on this device'); } }
+function missingStarterSkills() { return starterSkills.filter((base) => !learning.skills.some((skill) => skill.name === base.name)); }
+function restoreStarterSkills() {
+  const add = missingStarterSkills().slice(0, Math.max(0, 30 - learning.skills.length));
+  if (!add.length) { toast('No built-in skills to restore'); return; }
+  add.forEach((base) => learning.skills.push({ ...base }));
+  learning.removed = (learning.removed || []).filter((name) => !add.some((base) => base.name === name));
+  renderSkills(); persistLearning();
+}
 function renderSkills() {
+  renderSkillCards();
+  const missing = missingStarterSkills();
+  if (!missing.length) return;
+  const button = document.createElement('button');
+  button.textContent = missing.length === 1 ? 'Restore removed built-in skill' : `Restore ${missing.length} removed built-in skills`;
+  button.dataset.action = 'restore-skills';
+  $('skillList').append(button);
+}
+function renderSkillCards() {
   const list = $('skillList'); list.replaceChildren();
   if (!learning.skills.length) { const empty = document.createElement('p'); empty.className = 'notice'; empty.textContent = 'No skills yet. Add instructions for things Orbit should know how to do.'; list.append(empty); return; }
   learning.skills.forEach((skill, index) => { const card = document.createElement('div'); card.className = 'setting skill-card'; const top = document.createElement('div'); top.className = 'settingtop'; const label = document.createElement('label'); label.className = 'fieldlabel'; label.textContent = skill.name; const toggle = document.createElement('input'); toggle.type = 'checkbox'; toggle.checked = skill.active; toggle.dataset.skillActive = String(index); top.append(label, toggle); const area = document.createElement('textarea'); area.className = 'textinput'; area.rows = 4; area.value = skill.instructions; area.dataset.skillInstructions = String(index); const del = document.createElement('button'); del.className = 'danger'; del.textContent = 'Remove skill'; del.dataset.action = 'delete-skill'; del.dataset.skillDelete = String(index); card.append(top, area, del); list.append(card); });
@@ -2022,7 +2065,8 @@ document.addEventListener('click', (event) => {
     case 'add-skill': addSkill(); break;
     case 'save-learning': learning.memory = $('memoryText').value.slice(0, 6000); learning.memoryEnabled = $('memoryEnabled').getAttribute('aria-checked') === 'true'; learning.skills = learning.skills.map((s, i) => ({ ...s, instructions: document.querySelector(`[data-skill-instructions="${i}"]`)?.value.slice(0, 6000) ?? s.instructions, active: document.querySelector(`[data-skill-active="${i}"]`)?.checked ?? s.active })); persistLearning(); break;
     case 'toggle-memory': $('memoryEnabled').setAttribute('aria-checked', String($('memoryEnabled').getAttribute('aria-checked') !== 'true')); break;
-    case 'delete-skill': learning.skills.splice(Number(element.dataset.skillDelete), 1); renderSkills(); persistLearning(); break;
+    case 'delete-skill': { const [gone] = learning.skills.splice(Number(element.dataset.skillDelete), 1); if (gone && starterByName(gone.name) && !learning.removed.includes(gone.name)) learning.removed.push(gone.name); renderSkills(); persistLearning(); break; }
+    case 'restore-skills': restoreStarterSkills(); break;
     case 'clear-activity': activity = []; renderActivity(); toast('Activity cleared'); break;
     case 'toggle-desktop-control': if (desktopEnabled) stopDesktopControl(); else activateDesktopControl(); closeAccessMenu(); break;
     case 'clear-background': backgroundData = ''; backgroundLuminance = null; applyBackground(); persistPrefs(); $('backgroundFile').value = ''; break;
