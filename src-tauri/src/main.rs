@@ -2049,7 +2049,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
             let fresh = text.rfind("Orbit relay result").map_or(text.as_str(), |i| &text[i..]);
             let mut blocks = relay_blocks(fresh);
             if blocks.is_empty() {
-                CLIP_OK.store(*CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your text clipboard to read code blocks?")), std::sync::atomic::Ordering::SeqCst);
+                CLIP_OK.store(relay_full_access(state) || *CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your text clipboard to read code blocks?")), std::sync::atomic::Ordering::SeqCst);
                 blocks = copy_code_blocks(&title);
             }
             let mut store = commands.lock().unwrap_or_else(|e| e.into_inner());
@@ -4346,6 +4346,10 @@ fn relay_user_allows(block: &str) -> bool {
 static CLIP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static CLIP_ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn relay_full_access(state: &AgentState) -> bool {
+    state.access_mode.lock().map(|mode| matches!(*mode, AccessMode::Full)).unwrap_or(false)
+}
 
 static RELAY_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 

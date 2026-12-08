@@ -625,3 +625,7 @@ html body .msg-actions{align-items:center;min-height:24px}html body .msg-actions
 .bubble-toggle:hover{opacity:1}
 .bubble.clamped + .bubble-toggle{position:relative;z-index:1;margin:-40px auto 10px}
 #messages .msg.assistant{width:100%;max-width:min(100%,780px)}
+
+/* menu-layer-fix */
+.app .composerwrap{position:relative;z-index:30}
+.app .access-menu{z-index:40;background:linear-gradient(var(--panel),var(--panel)),#12171a}
