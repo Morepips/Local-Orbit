@@ -2724,45 +2724,117 @@ fn search_public_web(query: &str, state: &AgentState) -> Result<String, String> 
     cached_search(query, state, std::env::var_os("ORBIT_SEARXNG_URL").as_deref())
 }
 
-fn search_with_local_endpoint(
-    query: &str,
-    state: &AgentState,
-    local_search: Option<&std::ffi::OsStr>,
-) -> Result<String, String> {
-    let query = query.trim();
-    if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
-        return Err("Provide a public search query of 1–200 characters.".into());
-    }
-    let provider = if local_search.is_some() { "SearXNG" } else { "DuckDuckGo" };
-    let mut url = match local_search {
-        Some(raw) => {
-            let raw = raw.to_str().ok_or("Invalid ORBIT_SEARXNG_URL.")?;
-            let mut endpoint = local_endpoint(raw)
-                .map_err(|_| "ORBIT_SEARXNG_URL must be a local HTTP URL.")?;
-            let path = format!("{}/search", endpoint.path().trim_end_matches('/'));
-            endpoint.set_path(&path);
-            endpoint.query_pairs_mut().append_pair("format", "json");
-            endpoint
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchProvider<'a> {
+    DuckDuckGo,
+    Mwmbl,
+    SearXng(&'a std::ffi::OsStr),
+}
+
+impl SearchProvider<'_> {
+    fn name(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Mwmbl => "Mwmbl",
+            Self::SearXng(_) => "SearXNG",
         }
-        None => Url::parse("https://html.duckduckgo.com/html/")
-            .map_err(|e| format!("Invalid web search endpoint: {e}"))?,
-    };
-    url.query_pairs_mut().append_pair("q", query);
+    }
+
+    fn cooldown(self) -> Option<&'static std::sync::Mutex<Option<Instant>>> {
+        static DUCKDUCKGO: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        static MWMBL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        match self {
+            Self::DuckDuckGo => Some(&DUCKDUCKGO),
+            Self::Mwmbl => Some(&MWMBL),
+            Self::SearXng(_) => None,
+        }
+    }
+
+    fn blocked(self) -> String {
+        format!("{} temporarily blocked the automated lookup.", self.name())
+    }
+
+    fn reserve(self) -> Result<(), String> {
+        if let Some(cooldown) = self.cooldown() {
+            let mut next = cooldown.lock().map_err(|_| "Search cooldown is unavailable.")?;
+            let now = Instant::now();
+            if next.is_some_and(|deadline| deadline > now) {
+                return Err(self.blocked());
+            }
+            if self == Self::Mwmbl {
+                // The anonymous Mwmbl API permits one request per second per IP address.
+                *next = Some(now + Duration::from_secs(1));
+            }
+        }
+        Ok(())
+    }
+
+    fn back_off(self, delay: Duration) {
+        if let Some(cooldown) = self.cooldown() {
+            let mut next = cooldown.lock().unwrap_or_else(|error| error.into_inner());
+            let now = Instant::now();
+            let deadline = now.checked_add(delay).unwrap_or(now + Duration::from_secs(86_400));
+            *next = Some(next.map_or(deadline, |previous| previous.max(deadline)));
+        }
+    }
+
+    fn url(self, query: &str) -> Result<Url, String> {
+        let mut url = match self {
+            Self::SearXng(raw) => {
+                let raw = raw.to_str().ok_or("Invalid ORBIT_SEARXNG_URL.")?;
+                let mut endpoint = local_endpoint(raw)
+                    .map_err(|_| "ORBIT_SEARXNG_URL must be a local HTTP URL.")?;
+                let path = format!("{}/search", endpoint.path().trim_end_matches('/'));
+                endpoint.set_path(&path);
+                endpoint.query_pairs_mut().append_pair("format", "json");
+                endpoint
+            }
+            Self::DuckDuckGo => Url::parse("https://html.duckduckgo.com/html/")
+                .expect("fixed DuckDuckGo URL"),
+            Self::Mwmbl => Url::parse("https://api.mwmbl.org/api/v2/search/")
+                .expect("fixed Mwmbl URL"),
+        };
+        url.query_pairs_mut().append_pair("q", query);
+        Ok(url)
+    }
+}
+
+fn search_retry_delay(value: Option<&reqwest::header::HeaderValue>, now: std::time::SystemTime) -> Duration {
+    let delay = value.and_then(|value| value.to_str().ok()).and_then(|value| {
+        value.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+            httpdate::parse_http_date(value).ok().map(|date| date.duration_since(now).unwrap_or_default())
+        })
+    });
+    delay.unwrap_or(Duration::from_secs(60)).max(Duration::from_secs(1))
+}
+
+fn search_with_provider(query: &str, state: &AgentState, provider: SearchProvider<'_>) -> Result<String, String> {
+    let url = provider.url(query)?;
     state.require_running_turn()?;
+    provider.reserve()?;
+    let name = provider.name();
     let body = tauri::async_runtime::block_on(async {
         let http = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
+            .user_agent("Local Orbit (https://github.com/Morepips/Local-Orbit)")
             .build()
             .map_err(|_| "Could not initialize web search.")?;
         let response = http.get(url).send().await
-            .map_err(|_| format!("Web search could not reach {provider}."))?;
-        if provider == "DuckDuckGo" && matches!(response.status(), reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::TOO_MANY_REQUESTS) {
-            return Err("DuckDuckGo temporarily blocked the automated lookup. No other search provider was contacted.".into());
+            .map_err(|_| format!("Web search could not reach {name}."))?;
+        let status = response.status();
+        if (provider == SearchProvider::DuckDuckGo
+            && matches!(status, reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::FORBIDDEN))
+            || (provider.cooldown().is_some() && status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        {
+            provider.back_off(search_retry_delay(
+                response.headers().get(reqwest::header::RETRY_AFTER), std::time::SystemTime::now(),
+            ));
+            return Err(provider.blocked());
         }
-        if !response.status().is_success() {
-            return Err(format!("{provider} returned HTTP {} during web search.", response.status()));
+        if !status.is_success() {
+            return Err(format!("{name} returned HTTP {status} during web search."));
         }
         let mut response = response;
         let mut body = Vec::new();
@@ -2776,10 +2848,15 @@ fn search_with_local_endpoint(
         Ok::<_, String>(body)
     })?;
     state.require_running_turn()?;
-    if provider == "SearXNG" {
-        parse_searxng_results(&body)
-    } else {
-        parse_search_results(&body)
+    match provider {
+        SearchProvider::SearXng(_) | SearchProvider::Mwmbl => parse_search_json(&body, name),
+        SearchProvider::DuckDuckGo => {
+            let result = parse_search_results(&body);
+            if matches!(&result, Err(error) if is_search_block(error)) {
+                provider.back_off(Duration::from_secs(60));
+            }
+            result
+        }
     }
 }
 
@@ -2825,27 +2902,44 @@ fn official_fallback(query: &str) -> Option<String> {
     Some(json!({ "provider": "Official sources (search was blocked)", "evidence": "Official page links only", "results": results }).to_string())
 }
 
+fn lookup_search(
+    query: &str,
+    preferred: SearchProvider<'_>,
+    mut lookup: impl FnMut(SearchProvider<'_>) -> Result<String, String>,
+) -> Result<String, String> {
+    match lookup(preferred) {
+        Err(error) if preferred == SearchProvider::DuckDuckGo && is_search_block(&error) => {
+            match lookup(SearchProvider::Mwmbl) {
+                Ok(results) => Ok(results),
+                Err(error) if error == "Stopped by user." => Err(error),
+                Err(error) => official_fallback(query).ok_or_else(|| {
+                    format!("DuckDuckGo temporarily blocked the automated lookup. {error}")
+                }),
+            }
+        }
+        result => result,
+    }
+}
+
 fn cached_search(query: &str, state: &AgentState, local_search: Option<&std::ffi::OsStr>) -> Result<String, String> {
-    let key = query.trim().to_lowercase();
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
+        return Err("Provide a public search query of 1–200 characters.".into());
+    }
+    state.require_running_turn()?;
+    let preferred = local_search.map(SearchProvider::SearXng).unwrap_or(SearchProvider::DuckDuckGo);
+    let key = format!("{}:{}:{}", preferred.name(), local_search.unwrap_or_default().to_string_lossy(), query.to_lowercase());
     if let Ok(entries) = SEARCH_CACHE.lock() {
-        if let Some(hit) = cache_get(&entries, &key, std::time::Instant::now()) { return Ok(hit); }
-    }
-    let mut result = search_with_local_endpoint(query, state, local_search);
-    if matches!(&result, Err(e) if is_search_block(e)) {
-        for _ in 0..4 {
-            state.require_running_turn()?;
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Some(hit) = cache_get(&entries, &key, Instant::now()) {
+            return Ok(hit);
         }
-        result = search_with_local_endpoint(query, state, local_search);
     }
-    match result {
-        Ok(body) => {
-            if let Ok(mut entries) = SEARCH_CACHE.lock() { cache_put(&mut entries, key, std::time::Instant::now(), body.clone()); }
-            Ok(body)
-        }
-        Err(e) if is_search_block(&e) => official_fallback(query).ok_or(e),
-        Err(e) => Err(e),
+    let result = lookup_search(query, preferred, |provider| search_with_provider(query, state, provider))?;
+    state.require_running_turn()?;
+    if let Ok(mut entries) = SEARCH_CACHE.lock() {
+        cache_put(&mut entries, key, Instant::now(), result.clone());
     }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -2863,19 +2957,60 @@ mod search_fallback_tests {
     }
 
     #[test]
+    fn throttled_duckduckgo_switches_once_to_mwmbl() {
+        let mut attempted = Vec::new();
+        let results = lookup_search("example", SearchProvider::DuckDuckGo, |provider| {
+            attempted.push(provider.name());
+            match provider {
+                SearchProvider::DuckDuckGo => Err(provider.blocked()),
+                SearchProvider::Mwmbl => parse_search_json(
+                    br#"{"results":[{"url":"https://example.org","title":"Example","content":"Public result"}]}"#,
+                    provider.name(),
+                ),
+                SearchProvider::SearXng(_) => unreachable!(),
+            }
+        }).unwrap();
+        assert_eq!(attempted, ["DuckDuckGo", "Mwmbl"]);
+        let json: Value = serde_json::from_str(&results).unwrap();
+        assert_eq!(json["provider"], "Mwmbl");
+        assert_eq!(json["results"][0]["link"], "https://example.org/");
+    }
+
+    #[test]
+    fn local_search_failure_never_contacts_public_providers() {
+        let local = SearchProvider::SearXng(std::ffi::OsStr::new("http://127.0.0.1:8080"));
+        let error = lookup_search("test", local, |provider| {
+            assert_eq!(provider, local);
+            Err("SearXNG returned HTTP 429 during web search.".into())
+        }).unwrap_err();
+        assert!(error.starts_with("SearXNG"));
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let seconds = reqwest::header::HeaderValue::from_static("120");
+        let date = httpdate::fmt_http_date(now + Duration::from_secs(90));
+        let date = reqwest::header::HeaderValue::from_str(&date).unwrap();
+        assert_eq!(search_retry_delay(Some(&seconds), now), Duration::from_secs(120));
+        assert_eq!(search_retry_delay(Some(&date), now), Duration::from_secs(90));
+        assert_eq!(search_retry_delay(None, now), Duration::from_secs(60));
+    }
+
+    #[test]
     fn fallback_only_for_known_topics_and_only_on_blocks() {
         let rust: Value = serde_json::from_str(&official_fallback("latest stable Rust release").unwrap()).unwrap();
         assert_eq!(rust["results"][0]["link"], "https://doc.rust-lang.org/stable/releases.html");
         assert!(official_fallback("trust issues in teams").is_none());
-        assert!(is_search_block("DuckDuckGo temporarily blocked the automated lookup. No other search provider was contacted."));
+        assert!(is_search_block(&SearchProvider::DuckDuckGo.blocked()));
         assert!(!is_search_block("SearXNG returned HTTP 500 during web search."));
     }
 }
 
-fn parse_searxng_results(body: &[u8]) -> Result<String, String> {
+fn parse_search_json(body: &[u8], provider: &str) -> Result<String, String> {
     let payload: Value = serde_json::from_slice(body)
-        .map_err(|_| "SearXNG did not return JSON search results.")?;
-    let items = payload["results"].as_array().ok_or("SearXNG did not return a results list.")?;
+        .map_err(|_| format!("{provider} did not return JSON search results."))?;
+    let items = payload["results"].as_array().ok_or_else(|| format!("{provider} did not return a results list."))?;
     let results: Vec<_> = items.iter().filter_map(|item| {
         let url = Url::parse(item["url"].as_str()?).ok()?;
         if !matches!(url.scheme(), "http" | "https") || url.host().is_none()
@@ -2891,16 +3026,16 @@ fn parse_searxng_results(body: &[u8]) -> Result<String, String> {
         Some(json!({ "title": title, "link": url.as_str(), "description": description, "published_date": published_date }))
     }).take(6).collect();
     if results.is_empty() {
-        return Err("SearXNG returned no usable search results.".into());
+        return Err(format!("{provider} returned no usable search results."));
     }
-    Ok(json!({ "provider": "SearXNG", "evidence": "Search snippets only", "results": results }).to_string())
+    Ok(json!({ "provider": provider, "evidence": "Search snippets only", "results": results }).to_string())
 }
 
 fn parse_search_results(body: &[u8]) -> Result<String, String> {
     let html = String::from_utf8_lossy(body);
     let page = dom_query::Document::from(html.as_ref());
     if !page.select("#challenge-form, .anomaly-modal").is_empty() {
-        return Err("DuckDuckGo challenged the automated lookup. No other search provider was contacted.".into());
+        return Err("DuckDuckGo challenged the automated lookup.".into());
     }
     let search_origin = Url::parse("https://html.duckduckgo.com/")
         .expect("fixed DuckDuckGo origin");
@@ -2947,14 +3082,14 @@ fn local_search_requests_json_and_keeps_source_links() {
         let body = r#"{"results":[{"title":"Season report","url":"https://example.org/report","content":"Current season data","publishedDate":"2026-12-01T00:00:00Z"},{"title":"Invalid","url":"file:///secret"}]}"#;
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
     });
-    let result = search_with_local_endpoint("wide receivers 2026", &AgentState::default(), Some(std::ffi::OsStr::new(&endpoint))).unwrap();
+    let result = search_with_provider("wide receivers 2026", &AgentState::default(), SearchProvider::SearXng(std::ffi::OsStr::new(&endpoint))).unwrap();
     server.join().unwrap();
     let result: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(result["provider"], "SearXNG");
     assert_eq!(result["results"].as_array().unwrap().len(), 1);
     assert_eq!(result["results"][0]["link"], "https://example.org/report");
     assert_eq!(result["results"][0]["published_date"], "2026-12-01T00:00:00Z");
-    assert!(search_with_local_endpoint("test", &AgentState::default(), Some(std::ffi::OsStr::new("http://example.org"))).is_err());
+    assert!(search_with_provider("test", &AgentState::default(), SearchProvider::SearXng(std::ffi::OsStr::new("http://example.org"))).is_err());
 }
 
 #[cfg(test)]
