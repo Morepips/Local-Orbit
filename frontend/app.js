@@ -164,7 +164,7 @@ let workspaceScrollFrame = 0;
 const starterSkills = [
   { name: 'Desktop recovery', instructions: 'Read controls in the target window with inspect_desktop. Activate named controls directly when their identity is clear. Use one fresh screenshot when a control is visible but unavailable through accessibility, and click directly from that capture. Use native screen tools for desktop images. Verify the requested result once, then stop.', active: true },
   { name: 'Clipboard command runner', instructions: 'When the user asks you to run the command from their clipboard, run Get-Clipboard in PowerShell to read the exact text. Never read commands from screenshots. Say in one sentence what the command does. Run it only if it reads and prints; if it would delete, change, install, download or send anything, ask first. When it finishes, copy the output with Set-Clipboard and stop. Do not click, paste or send anything in other windows.', active: true },
-  { name: 'Chat relay', instructions: 'Use relay_round whenever the user wants you to work with another chat window or agent, such as Claude, Codex or ChatGPT. Any wording counts, for example: take the commands from that window, run what it says, answer it, keep going with it, or just relay. No special word is needed. Work out the window title from the sentence or from the windows open on screen, and use the one matching the name the user gave. If no name is given and only one chat window is plausible, use it. Call relay_round once. It keeps going by itself: it reads the newest command from that window, runs it, sends the result back and waits for the next one, until it says it finished, hit a usage limit, or the user presses Esc. Do not call it again unless it says it stopped early and the user wants more. Never write your own scripts, key presses or clicks for this.', active: true },
+  { name: 'Chat relay', instructions: 'Use relay_round whenever the user wants you to work with another chat window or agent. Any wording counts, for example: take the commands from that window, run what it says, answer it, keep going with it, or just relay. No special word is needed. Work out the window title from the sentence or from the windows open on screen, and use the one matching the name the user gave. If no name is given and only one chat window is plausible, use it. Preview with relay_round before asking it to run a command. After a completed round, stop if the user asked for only one round. Stop on usage limits, questions for the user, or cancellation. Never write your own scripts, key presses or clicks for this.', active: true },
   { name: 'Focused task completion', instructions: 'Understand the requested outcome, then do the smallest useful sequence that completes it. Prefer direct action over unnecessary exploration. Verify once with the cheapest reliable signal and stop when done.', active: true },
   { name: 'Careful file edits', instructions: 'Before changing files, inspect the relevant existing content and follow the project conventions. Make the smallest complete change, preserve unrelated work, and report the files changed and how the result was checked.', active: true },
 ];
@@ -802,7 +802,7 @@ function safeArgs(s) { try { return JSON.parse(s || '{}') || {}; } catch { retur
 function toolTitle(call) {
   const args = safeArgs(call.function.arguments);
   const name = call.function.name;
-  const title = ({ search_web: 'Search the web', read_public_page: 'Read public page', get_weather: 'Get weather', wait_for_window: 'Wait for window', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', run_shell: 'Run PowerShell command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
+  const title = ({ rea_inspect: 'Inspect JavaScript app with REA', search_web: 'Search the web', read_public_page: 'Read public page', get_weather: 'Get weather', wait_for_window: 'Wait for window', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', run_shell: 'Run PowerShell command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
   let detail = '';
   if (name === 'run_terminal') detail = `Working directory: ${String(args.working_directory || homeDirectory).replace(/^\\\\\?\\/, '')}\n\n${args.command || ''}`;
   else if (name === 'read_file' && (args.start_line !== undefined || args.line_count !== undefined)) {
@@ -1249,14 +1249,8 @@ async function runAgent(placeholder, generation, previousRequest = '') {
         messages[0].content += '\n\n' + textOnlyScreenRule;
         continue;
       }
-      if (!hasToolActivity && /tool.?call|function.?call|unsupported.*tool|tools.*not supported/i.test(detail)) {
-        if (needsWebLookup) return showLookupUnavailable(placeholder);
-        const content = 'This model or endpoint rejected tool calling. Choose a tool-capable model for desktop and terminal work.';
-        placeholder.classList.remove('thinking');
-        setAssistantText(placeholder.querySelector('.bubble'), content);
-        messages.push({ role: 'assistant', content });
-        addActivity('Model rejected tool calling');
-        return content;
+      if (!hasToolActivity && needsWebLookup && modelRejectsTools(detail)) {
+        return showLookupUnavailable(placeholder);
       }
       throw error;
     }
@@ -1396,7 +1390,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
       hasSuccessfulTool ||= previousToolSucceeded;
       if (previousToolSucceeded) {
         const observation = String(decision.result);
-        const readOnly = ['read_file', 'list_files', 'find_files', 'search_web', 'read_public_page', 'get_weather', 'inspect_desktop', 'list_elements', 'wait_for_window', 'glob_files', 'grep_files', 'git_read'].includes(call.function.name);
+        const readOnly = ['read_file', 'list_files', 'find_files', 'search_web', 'read_public_page', 'get_weather', 'inspect_desktop', 'list_elements', 'wait_for_window', 'glob_files', 'grep_files', 'git_read', 'rea_inspect'].includes(call.function.name);
         madeProgress ||= !readOnly || (lastObservations.get(fingerprint) !== observation && !seenObservations.has(observation)); if (readOnly) seenObservations.add(observation);
         if (readOnly) lastObservations.set(fingerprint, observation);
       }
@@ -1693,7 +1687,7 @@ function renderWeatherCard(bubble) {
   row.append(make('span', 'font-size:34px;font-weight:600;line-height:1.1;', r(w.temperature) + tu), make('span', 'font-size:15px;', String(w.conditions || '')));
   card.append(row);
   const t = w.today || {};
-  const facts = ['High ' + r(t.high) + tu + ' / Low ' + r(t.low) + tu, 'Feels like ' + r(w.feels_like) + tu, 'Rain ' + r(t.rain_chance_percent) + '%', 'Wind ' + r(w.wind_speed) + ' ' + wu, 'Humidity ' + r(w.humidity_percent) + '%'];
+  const facts = ['High ' + r(t.high) + tu + ' / Low ' + r(t.low) + tu, 'Feels like ' + r(w.feels_like) + tu, 'Rain chance today ' + r(t.rain_chance_percent) + '%', 'Wind ' + r(w.wind_speed) + ' ' + wu, 'Humidity ' + r(w.humidity_percent) + '%'];
   const grid = make('div', 'display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:6px;font-size:13px;opacity:.9;');
   facts.forEach((f) => grid.append(make('span', '', f)));
   card.append(grid);
@@ -1786,7 +1780,7 @@ function renderAssistantMarkdown(bubble, source) {
   const messageHeader = bubble.closest('.msg')?.querySelector('.who');
   const msgEl = bubble.closest('.msg'); const keptStats = msgEl?.querySelector('.turn-stats'); msgEl?.querySelectorAll('.msg-actions').forEach((row) => row.remove()); messageHeader?.querySelectorAll(':scope > .copy-button').forEach((button) => button.remove()); let actions = bubble; if (msgEl && messageHeader) { actions = document.createElement('div'); actions.className = 'msg-actions'; bubble.after(actions); if (keptStats) actions.append(keptStats); }
   addCopyButton(actions, rawText, 'Copy Orbit response');
-  window.orbitSpeak?.(actions, rawText); if (actions !== bubble) { const rb = document.createElement("button"); rb.type = "button"; rb.className = "copy-button retry-button"; rb.title = "Retry"; rb.setAttribute("aria-label", "Retry this reply"); rb.innerHTML = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.8-4.3"/><path d="M16 3.5V6h-2.5"/></svg>'; rb.addEventListener("click", () => { if (busy) { toast("Wait for the current reply to finish"); return; } let i = messages.length - 1; while (i > 0 && messages[i].role !== "user") i -= 1; const raw = i > 0 && typeof messages[i].content === "string" ? messages[i].content.replace(midTurnPrefix, "") : ""; if (!raw) return; if (raw.includes("\n[Attached:")) { toast("Attach the file again to retry"); return; } toast("Retrying"); toast("Retrying"); toast("Retrying"); messages.length = i; const users = [...document.querySelectorAll("#messages .msg.user")]; const lastUser = users[users.length - 1]; while (lastUser && lastUser.nextSibling) lastUser.nextSibling.remove(); nextSendShown = true; $("prompt").value = raw; Promise.resolve().then(() => sendMessage()).catch((e) => toast("Retry failed: " + String(e))); setTimeout(() => { if (!busy) toast("Retry did not send (blocked or error)"); }, 300); }); actions.append(rb); }
+  window.orbitSpeak?.(actions, rawText); if (actions !== bubble) { const rb = document.createElement("button"); rb.type = "button"; rb.className = "copy-button retry-button"; rb.title = "Retry"; rb.setAttribute("aria-label", "Retry this reply"); rb.innerHTML = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.8-4.3"/><path d="M16 3.5V6h-2.5"/></svg>'; rb.addEventListener("click", () => { if (busy) { toast("Wait for the current reply to finish"); return; } let i = messages.length - 1; while (i > 0 && messages[i].role !== "user") i -= 1; const raw = i > 0 && typeof messages[i].content === "string" ? messages[i].content.replace(midTurnPrefix, "") : ""; if (!raw) return; if (raw.includes("\n[Attached:")) { toast("Attach the file again to retry"); return; } toast("Retrying"); messages.length = i; const users = [...document.querySelectorAll("#messages .msg.user")]; const lastUser = users[users.length - 1]; while (lastUser && lastUser.nextSibling) lastUser.nextSibling.remove(); nextSendShown = true; $("prompt").value = raw; Promise.resolve().then(() => sendMessage()).catch((e) => toast("Retry failed: " + String(e))); setTimeout(() => { if (!busy) toast("Retry did not send (blocked or error)"); }, 300); }); actions.append(rb); }
 }
 function fitBubble(bubble) {
   if (!bubble || !bubble.parentElement || bubble.classList.contains('thinking-indicator')) return;
@@ -1810,13 +1804,37 @@ function addMsg(role, text) {
   else bubble.textContent = text;
   scheduleWorkspaceBottomScroll(true); return wrapper;
 }
+function directLocalTime(text) {
+  if (!/^(?:please\s+)?(?:(?:what(?:['’]s|\s+is)\s+(?:the\s+)?|tell me (?:the )?)?(?:what\s+)?(?:current |local )?time(?: (?:is it|right now|now|on (?:this|my) (?:pc|computer)))?)[?.!]*$/i.test(text.trim())) return '';
+  return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }).format(new Date());
+}
+
+function modelRejectsTools(detail) {
+  return /(?:does not support|unsupported|not supported|disabled|not available).{0,70}(?:tool.?call|function.?call|\btools\b)|(?:tool.?call|function.?call|\btools\b).{0,70}(?:not supported|unsupported|disabled|not available)/i.test(detail);
+}
+
+function modelFailureMessage(error) {
+  const detail = String(error);
+  if (/out of (?:video |gpu )?memory|\bvram\b.{0,80}(?:not enough|insufficient|exhausted)|(?:insufficient|not enough).{0,80}(?:vram|gpu memory)|(?:cuda|gpu).{0,60}allocat.{0,40}fail/i.test(detail)) {
+    return 'The model ran out of memory. Try a smaller model or lower the context size in your model server.';
+  }
+  if (/(?:context|prompt|input).{0,80}(?:too (?:small|long|large)|exceed|overflow)|(?:exceed|larger than|too many).{0,80}(?:context|prompt tokens|input tokens)|context_length_exceeded/i.test(detail)) {
+    return 'The request exceeded the model’s context limit. Start a new chat, shorten the input, or increase the context size in your model server.';
+  }
+  if (modelRejectsTools(detail)) {
+    return 'This model or endpoint rejected tool calling. Choose a tool-capable model for desktop and terminal work.';
+  }
+  return 'I couldn’t get a reply: ' + detail;
+}
+
 const midTurnPrefix = "The user sent this while you were working. Finish the current task first, then answer this too: "; let nextSendShown = false; const queuedMessages = []; function queueMessage() { const input = $("prompt"); const text = input.value.trim(); if (!text) return; queuedMessages.push({ text, gen: conversationGeneration }); addMsg("user", text); if (activeAssistantPlaceholder) $("messages").append(activeAssistantPlaceholder); input.value = ""; input.style.height = "auto"; } async function sendMessage() {
   const input = $('prompt'); const typed = input.value.trim(); const attached = window.orbitAttachments; const hasMedia = !nextSendShown && Boolean(attached?.count()); if ((!typed && !hasMedia) || busy || window.orbitPickerGuard?.()) return;
   if (!nextSendShown && attached?.busy()) { toast('Still reading the attachment'); return; }
   const content = typed || 'Describe what is attached.';
+  const localTime = hasMedia ? '' : directLocalTime(content);
   const literalCommand = /^\/run\s+([\s\S]+)$/i.exec(content)?.[1];
   const directWeather = !hasMedia && !forbidsWebLookup(content) && isCurrentWeatherRequest(content) && explicitWeatherPlace(content);
-  if (((!selectedModel || !isLocalEndpoint(endpoint)) && !literalCommand && !directWeather) || !invoke) { openSettings('providers'); toast('Connect a model first'); return; }
+  if (!localTime && (((!selectedModel || !isLocalEndpoint(endpoint)) && !literalCommand && !directWeather) || !invoke)) { openSettings('providers'); toast('Connect a model first'); return; }
   compactPriorAgentTrace();
   const previousRequest = messages.findLast((item) => item.role === 'user')?.content || '';
   const useAgentTools = !hasMedia && shouldUseAgentTools(content, previousRequest);
@@ -1824,7 +1842,15 @@ const midTurnPrefix = "The user sent this while you were working. Finish the cur
   const media = hasMedia && !literalCommand ? attached.take() : [];
   messages.push({ role: 'user', content: media.length ? content + '\n' + attached.label(media) : content }); if (nextSendShown) nextSendShown = false; else { const shown = addMsg('user', typed); if (media.length) attached.show(shown.querySelector('.bubble'), media); } input.value = ''; input.style.height = 'auto';
   saveCurrentChat();
-  if (activePage !== 'chat') navigate('chat'); else navigate('chat');
+  navigate('chat');
+  if (localTime) {
+    const reply = 'Your computer’s local time is ' + localTime + '.';
+    addMsg('assistant', reply);
+    messages.push({ role: 'assistant', content: reply });
+    $('activityStatus').textContent = 'Local time checked';
+    saveCurrentChat();
+    return;
+  }
   busy = true; renderHistory(); $('activityStatus').textContent = 'Starting ' + selectedModel + ' if idle…'; $('activityStatus').classList.add('working'); $('composerWrap').classList.add('is-working');
   invoke('set_agent_working', { working: true }).catch((error) => { addActivity('Windows could not hold the computer awake for this request: ' + String(error)); });
   addActivity('Sending your message to ' + selectedModel);
@@ -1863,8 +1889,8 @@ const midTurnPrefix = "The user sent this while you were working. Finish the cur
     if (generation === conversationGeneration) $('activityStatus').textContent = 'Reply received from ' + selectedModel;
   } catch (error) {
     if (generation !== conversationGeneration) return;
-    placeholder.classList.remove('thinking'); setAssistantText(placeholder.querySelector('.bubble'), 'I couldn’t get a reply: ' + String(error));
-    $('activityStatus').textContent = 'Request failed · check the endpoint'; addActivity('Request failed: ' + String(error));
+    placeholder.classList.remove('thinking'); setAssistantText(placeholder.querySelector('.bubble'), modelFailureMessage(error));
+    $('activityStatus').textContent = 'Request failed'; addActivity('Request failed: ' + String(error));
   } finally {
     if (generation === conversationGeneration) {
       finishWorkEta();
@@ -2381,15 +2407,6 @@ async function firstRunSetup() {
   await scan();
 }
 setTimeout(firstRunSetup, 1200);
-
-setTimeout(async () => {
-  try {
-    if (await invoke('take_resume_flag') && !$('prompt').value.trim()) {
-      $('prompt').value = 'Finish this task in Claude. Orbit just restarted. First read the last line of C:/dev/local-orbit/restart-result.txt. Then call set_window_text with window_title Claude and submit true, sending the text Orbit relay result: followed by that line. Then call relay_round once.';
-      await sendMessage();
-    }
-  } catch (error) { console.error(error); }
-}, 6000);
 
 setInterval(async () => {
   try { for (const line of await invoke('take_relay_log')) addActivity(line); } catch (error) { console.error(error); }

@@ -4,6 +4,8 @@ mod tools;
 mod public_page;
 mod shell_tool;
 mod harness_core;
+#[cfg(windows)]
+mod rea;
 mod harness_tools;
 mod window_tools; mod multi_edit; mod watch_tool;
 
@@ -704,10 +706,9 @@ async fn send_chat_inner(
         .await
         .map_err(|e| local_ai_error(&e))?;
     if !response.status().is_success() {
-        return Err(format!(
-            "Model service returned HTTP {}.",
-            response.status()
-        ));
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        return Err(model_http_error(status, &detail));
     }
     let result = response
         .json::<ChatResponse>()
@@ -1769,29 +1770,31 @@ fn set_window_text(
             }
         }
         {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_BACK, VK_MENU, VK_RETURN, VK_SPACE};
+            use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_BACK, VK_RETURN, VK_SPACE};
+            let Some(handle) = window.CurrentNativeWindowHandle().ok().filter(|handle| !handle.0.is_null()) else {
+                return Ok(format!("{wrote} No Send button appeared. Press Enter in the target window to send."));
+            };
+            if IsIconic(handle).as_bool() { let _ = ShowWindow(handle, SW_RESTORE); }
+            if GetForegroundWindow() != handle { let _ = SetForegroundWindow(handle); }
+            if GetForegroundWindow() == handle { let _ = field.SetFocus(); }
+            let input_ready = || GetForegroundWindow() == handle
+                && field.CurrentHasKeyboardFocus().unwrap_or_default().as_bool();
+            if !input_ready() {
+                return Ok(format!("{wrote} No Send button appeared and Windows could not focus the target editor. Press Enter in the target window to send."));
+            }
             let tap = |key: u8| {
                 keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(30));
                 keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(60));
             };
-            tap(VK_MENU.0 as u8);
-            let _ = window.SetFocus();
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            let _ = field.SetFocus();
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let in_front = automation
-                .ElementFromHandle(GetForegroundWindow())
-                .and_then(|w| w.CurrentName())
-                .map(|n| n.to_string() == title)
-                .unwrap_or(false);
-            if !in_front {
-                return Ok(format!("{wrote} No Send button appeared and Windows would not bring the window forward, so nothing was sent. Ask the user to press Enter."));
-            }
             tap(VK_SPACE.0 as u8);
             tap(VK_BACK.0 as u8);
             std::thread::sleep(std::time::Duration::from_millis(500));
+            require_computer_control(state)?;
+            if !input_ready() {
+                return Ok(format!("{wrote} The target editor lost focus. Press Enter there to send."));
+            }
             tap(VK_RETURN.0 as u8);
             std::thread::sleep(std::time::Duration::from_millis(900));
             let left = pattern.CurrentValue().map(|v| v.to_string()).unwrap_or_default();
@@ -1810,7 +1813,7 @@ fn set_window_text(_title_filter: &str, _control_name: &str, _text: &str, _submi
 }
 
 #[cfg(windows)]
-fn window_page_text(title_filter: &str) -> Result<(String, String), String> {
+fn window_page_text(title_filter: &str) -> Result<(String, String, isize), String> {
     use windows::Win32::UI::Accessibility::{IUIAutomationTextPattern, UIA_TextPatternId};
     let wanted = title_filter.trim().to_lowercase();
     if wanted.is_empty() {
@@ -1827,6 +1830,7 @@ fn window_page_text(title_filter: &str) -> Result<(String, String), String> {
             .FindAll(TreeScope_Children, &condition)
             .map_err(|e| format!("Could not list desktop windows: {e}"))?;
         let mut best = None;
+        let mut ambiguous = false;
         for index in 0..windows.Length().unwrap_or(0).min(80) {
             let Ok(window) = windows.GetElement(index) else {
                 continue;
@@ -1846,11 +1850,20 @@ fn window_page_text(title_filter: &str) -> Result<(String, String), String> {
             let score = if lower == wanted { 2 } else if lower.starts_with(&wanted) { 1 } else { 0 };
             if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
                 best = Some((score, window, title));
+                ambiguous = false;
+            } else if best.as_ref().is_some_and(|(best_score, _, _)| score == *best_score) {
+                ambiguous = true;
             }
         }
         let Some((_, window, title)) = best else {
             return Err("No open window has a title containing that text.".into());
         };
+        if ambiguous {
+            return Err("More than one window matches this relay title. Choose one with a unique title.".into());
+        }
+        let handle = window.CurrentNativeWindowHandle().ok()
+            .filter(|handle| !handle.0.is_null())
+            .ok_or_else(|| "The relay window has no usable Windows handle.".to_string())?;
         let items = window
             .FindAll(TreeScope_Descendants, &condition)
             .map_err(|e| format!("Could not read that window: {e}"))?;
@@ -1872,7 +1885,7 @@ fn window_page_text(title_filter: &str) -> Result<(String, String), String> {
                 .GetText(-1)
                 .map_err(|e| format!("Could not read the page text: {e}"))?
                 .to_string();
-            return Ok((title, text));
+            return Ok((title, text, handle.0 as isize));
         }
         Err("This window has no readable page text. Use read_window instead.".into())
     })
@@ -1925,46 +1938,49 @@ fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load
         .replace("TITLE", &title_filter.replace('\'', ""))
         .replace("OUTFILE", &out.to_string_lossy());
     let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).creation_flags(0x0800_0000).status();
-    let text = std::fs::read_to_string(&out).ok()?;
+    let text = std::fs::read_to_string(&out);
+    let _ = std::fs::remove_file(&out);
+    let text = text.ok()?;
     let block = text.lines().filter(|l| !matches!(l.trim(), "ORBIT-RUN" | "ORBIT-END" | "ORBIT_RUN" | "ORBIT_END")).collect::<Vec<_>>().join("\n").trim().to_string();
     if block.is_empty() { None } else { Some(block) }
 }
 
-/// Which finished message a code block sits in. The same block after a reply with no blocks stays seen; a repeat in a new message is new.
-    #[allow(dead_code)]
-    fn relay_block_msg(text: &str) -> usize {
-        let (mut msgs, mut at) = (0usize, 0usize);
-        for l in text.lines() { match l.trim() { "Retry" => msgs += 1, "Copy to clipboard" | "ORBIT-END" => at = msgs, _ => {} } }
-        at
-    }
+/// Only inspect the current reply after stripping its trailing UI controls.
+fn relay_asks_user(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let end = lines.iter().rposition(|line| *line == "Retry").unwrap_or(lines.len());
+    let start = lines[..end].iter().rposition(|line| *line == "Retry").map_or(0, |i| i + 1);
+    let controls = ["upgrade", "dismiss", "copy", "read aloud", "good response", "bad response", "copy to clipboard", "just now"];
+    lines[start..end].iter().rev().map(|line| line.to_ascii_lowercase())
+        .filter(|line| !line.is_empty() && !controls.contains(&line.as_str()) && !line.chars().all(|c| c == '\u{fffc}'))
+        .take(6)
+        .any(|line| line.ends_with('?') || ["do you want", "would you like", "reply with", "let me know", "wait for"]
+            .iter().any(|prefix| line.starts_with(prefix)))
+}
 
-    /// True when the end of the newest message asks the user something. Looks at the last few real lines only.
-    #[allow(dead_code)]
-    fn relay_asks_user(text: &str) -> bool {
-        let all: Vec<&str> = text.lines().collect();
-        let end = all.iter().rposition(|l| l.trim() == "Retry").unwrap_or(all.len());
-        let skip = ["upgrade", "dismiss", "copy", "read aloud", "good response", "bad response", "copy to clipboard", "just now", "claude code is built into this app"];
-        let lines: Vec<String> = all[..end].iter().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty() && !skip.contains(&l.as_str()) && !l.chars().all(|c| c == '\u{fffc}')).collect();
-        let start = lines.len().saturating_sub(6);
-        lines[start..].iter().any(|l| l.contains('?') || ["do you want", "would you like", "reply with", "let me know", "wait for"].iter().any(|p| l.starts_with(p)))
-    }
+fn relay_window_busy(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    lines.iter().rev().take(12).any(|line| {
+        matches!(*line, "Stop response" | "[Button] Stop response" | "Stop generating" | "[Button] Stop generating")
+            || line.strip_suffix(" is responding").is_some_and(|label| {
+                !label.is_empty() && label.len() <= 32
+                    && label.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+            })
+    })
+}
 
-    /// Keeps the relay history short so each round stays fast.
-    #[allow(dead_code)]
-    fn relay_trim_ran() {
-        let p = std::env::temp_dir().join("orbit-ran.txt");
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            let items: Vec<&str> = s.split('\u{1}').filter(|x| !x.is_empty()).collect();
-            if items.len() > 200 { let keep = items[items.len() - 200..].join("\u{1}") + "\u{1}"; let _ = std::fs::write(&p, keep); }
-        }
-    }
+fn relay_usage_limit(text: &str) -> Option<&str> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    lines.into_iter().rev().take(24).find(|line| {
+        let lower = line.to_ascii_lowercase().replace('’', "'");
+        let pct: String = lower.trim_start_matches("over ").chars().take_while(|c| c.is_ascii_digit()).collect();
+        (lower.contains("% of your") && lower.contains("limit") && lower.contains("resets")
+            && pct.parse::<u32>().is_ok_and(|n| n >= 90))
+            || ["you've hit your session limit", "you have reached your usage limit", "you're out of extra usage", "usage limit reached"]
+                .iter().any(|prefix| lower.starts_with(prefix))
+    })
+}
 
-    /// True while the other window is still writing its reply.
-    fn relay_window_busy(text: &str) -> bool {
-        let all: Vec<&str> = text.lines().map(str::trim).collect(); let from = all.len().saturating_sub(12); all[from..].iter().any(|l| matches!(*l, "Stop response" | "[Button] Stop response" | "Claude is responding"))
-    }
-
-    /// Keeps the end of long output, where errors and exit codes are.
 fn last_chars(text: &str, max: usize) -> String {
     let skip = text.chars().count().saturating_sub(max);
     text.chars().skip(skip).collect()
@@ -1980,36 +1996,62 @@ fn relay_finished(out: &str) -> bool {
 
 #[cfg(windows)]
 fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool, state: &AgentState) -> Result<String, String> {
-    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    state.require_running_turn()?;
+    use std::collections::{HashMap, VecDeque};
+    type RelayCommands = (HashMap<isize, String>, VecDeque<(isize, String)>);
+    static COMMANDS: OnceLock<std::sync::Mutex<RelayCommands>> = OnceLock::new();
+    let commands = COMMANDS.get_or_init(|| std::sync::Mutex::new((HashMap::new(), VecDeque::new())));
     let deadline = Instant::now() + Duration::from_secs(wait_secs.clamp(5, 240));
-    let (block, page) = loop {
-        require_computer_control(state)?; let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); CLIP_OK.store(full || *CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your clipboard to read code blocks? Your text clipboard is restored afterwards.")), std::sync::atomic::Ordering::SeqCst);
-        if !CLIP_OK.load(std::sync::atomic::Ordering::SeqCst) { return Ok("The user said No to clipboard access, so the relay cannot read code blocks. Stop now and tell the user in one sentence.".into()); } let (_, text) = window_page_text(title_filter)?;
-        if let Some(banner) = text.lines().map(str::trim).find(|l| {
-            let pct: String = l.trim_start_matches("Over ").chars().take_while(|c| c.is_ascii_digit()).collect();
-            l.contains("% of your") && l.contains("limit") && l.contains("Resets") && pct.parse::<u32>().map_or(false, |n| n >= 90)
-        }) {
-            let note = save_handoff(title_filter, control_name, state)?; return Ok(note + &format!("USAGE LIMIT: the other window says \"{banner}\". Stop the relay now and run nothing else. In one sentence tell the user the limit and the reset time, and say a handoff summary is needed."));
+    let (key, target, block) = loop {
+        state.require_running_turn()?;
+        require_computer_control(state)?;
+        let (title, text, key) = window_page_text(title_filter)?;
+        if let Some(banner) = relay_usage_limit(&text) {
+            return Ok(format!("USAGE LIMIT: the other window reports \"{banner}\". Stop the relay and report the limit and reset time."));
         }
-        let key = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-            let busy = relay_window_busy(&text); let msgs = relay_block_msg(&text); let mut ran: Vec<String> = std::fs::read_to_string(std::env::temp_dir().join("orbit-ran.txt")).unwrap_or_default().split('\u{1}').map(key).collect();
-            ran.extend(std::fs::read_to_string(std::env::temp_dir().join("orbit-last.txt")).ok().map(|s| key(&s)));
-            ran.extend(LAST.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(key));
-            let unseen = |b: &String| !ran.contains(&format!("{}#{}", msgs, key(b)));
-            if busy { } else if let Some(newest) = relay_blocks(&text).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)) {
-                std::thread::sleep(Duration::from_secs(8)); state.require_running_turn()?; let (_, again) = window_page_text(title_filter)?; if relay_blocks(&again).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)).as_ref() == Some(&newest) { break (newest, again); }
+        if !relay_window_busy(&text) {
+            if text.lines().rev().take(12).any(|line| line.trim() == "ORBIT-DONE") {
+                return Ok("The other window said ORBIT-DONE. The relay is finished.".into());
             }
+            if relay_asks_user(&text) {
+                return Ok(format!("The other window is asking the user something. Nothing ran.\n{}", last_chars(&text, 1200)));
+            }
+            let candidate = relay_blocks(&text).pop().or_else(|| {
+                CLIP_OK.store(*CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your text clipboard to read code blocks?")), std::sync::atomic::Ordering::SeqCst);
+                copy_last_code_block(&title)
+            });
+            if let Some(block) = candidate {
+                let mut state = commands.lock().unwrap_or_else(|e| e.into_inner());
+                if state.1.iter().any(|(window, previous)| *window == key && *previous == block) {
+                    if run { return Ok("This command was already handled in this window. Nothing ran.".into()); }
+                } else if !run {
+                    state.0.insert(key, block.clone());
+                    return Ok(format!("NOT RUN YET. End of that window:\n{}\n\nNewest command:\n{block}", last_chars(&text, 1200)));
+                } else if state.0.remove(&key).as_deref() == Some(block.as_str()) {
+                    state.1.push_back((key, block.clone()));
+                    if state.1.len() > 200 { state.1.pop_front(); }
+                    break (key, title, block);
+                } else {
+                    return Ok("The command changed or was not previewed. Nothing ran. Preview the current command before asking to run it.".into());
+                }
+            }
+        }
         if Instant::now() >= deadline {
-            return Ok(format!("No new command. End of that window:\n{}\n\nNever run the other window's commands yourself with run_shell or any other tool. If it asks the user something or is finished, tell the user. If it is still writing, call relay_round again.", last_chars(&text, 2000)));
+            return Ok("No new command appeared. Nothing ran. Stop if the other window is still busy or has reached its usage limit.".into());
         }
         std::thread::sleep(Duration::from_millis(1500));
     };
-    if !run { return Ok(format!("NOT RUN YET. End of that window:\n{}\n\nNewest command:\n{block}\n\nIf the message wants this run now, call relay_round with run=true. If it asks the user something, says wait, or the command is for later, do not run it; tell the user.", last_chars(&page, 2000))); } if relay_asks_user(&page) { return Ok(format!("NOT RUN, THE OTHER WINDOW IS ASKING THE USER SOMETHING. End of that window:\n{}\n\nDo not run anything. Tell the user what it asks and wait for their answer.", last_chars(&page, 2000))); } *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); relay_trim_ran(); RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay read: {}", block.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{}#{}\u{1}", relay_block_msg(&page), block.split_whitespace().collect::<Vec<_>>().join(" ")).as_bytes()); }
 
-    let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); state.require_running_turn()?; let message = if let Some(word) = if full { None } else { if relay_read_only(&block) || relay_user_allows(&block) { None } else { Some("a command the user did not allow, or one too long to show".to_string()) } } {
-        format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")
-    } else {
+    state.require_running_turn()?;
+    if !relay_read_only(&block) && !relay_user_allows(&block) {
+        return Ok("The user said No to this relay command, or it was too long to approve. Nothing ran.".into());
+    }
+    state.require_running_turn()?;
+    let (current, current_text, handle) = window_page_text(&target)?;
+    if handle != key || current != target || relay_window_busy(&current_text) || relay_usage_limit(&current_text).is_some() || relay_asks_user(&current_text) {
+        return Ok("The relay window changed while waiting for approval. Nothing ran.".into());
+    }
+    RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay ran a {} character command", block.chars().count()));
+    let message = {
         let output = match shell_tool::run(&block, 240, false) {
             Ok(text) => text,
             Err(text) => text,
@@ -2026,13 +2068,12 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
     }
     .replace("ORBIT-", "ORBIT_");
 
-    let sent = match set_window_text(title_filter, control_name, &message, true, state) {
-        Ok(done) => done,
-        Err(first) if !control_name.trim().is_empty() => {
-            set_window_text(title_filter, "", &message, true, state).map_err(|second| format!("{first} / {second}"))?
-        }
-        Err(first) => return Err(first),
-    };
+    state.require_running_turn()?;
+    let (current, _, handle) = window_page_text(&target)?;
+    if handle != key || current != target {
+        return Err("The relay window changed. The command result was not sent.".into());
+    }
+    let sent = set_window_text(&target, control_name, &message, true, state)?;
     Ok(format!(
         "Ran a {} character block. {sent}\nRound finished. Unless the user asked for one round only, call relay_round again to read the reply.",
         block.chars().count()
@@ -2147,6 +2188,17 @@ fn read_window_text(_title_filter: &str, _offset: usize, _from_end: bool) -> Res
     Err("Reading a window needs Windows.".into())
 }
 
+/// Return no bounds on accessor failure, and an empty string for zero-area controls.
+#[cfg(windows)]
+fn visible_control_bounds(element: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Option<String> {
+    let rect = unsafe { element.CurrentBoundingRectangle().ok()? };
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return Some(String::new());
+    }
+    Some(format!("{},{} {}x{}", rect.left, rect.top,
+        rect.right.saturating_sub(rect.left), rect.bottom.saturating_sub(rect.top)))
+}
+
 #[cfg(windows)]
 fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
     with_ui_automation(|automation| unsafe {
@@ -2177,7 +2229,8 @@ fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
                 output.push_str("The requested window is not in the foreground. Keyboard input would go elsewhere.\n");
             }
         }
-        let mut name_indexes: HashMap<(String, String, String), usize> = HashMap::new();
+        let mut seen_controls = std::collections::HashSet::new();
+        let mut name_indexes: HashMap<(i32, String, String), usize> = HashMap::new();
         let mut visible_text = std::collections::HashSet::new();
         let mut count = 0;
         for window_index in 0..windows.Length().unwrap_or(0).min(40) {
@@ -2236,29 +2289,22 @@ fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
                 {
                     continue;
                 }
-                if let Ok(r) = element.CurrentBoundingRectangle() {
-                    if r.right <= r.left || r.bottom <= r.top {
+                let bounds = visible_control_bounds(&element);
+                if bounds.as_deref() == Some("") {
+                    continue;
+                }
+                if let Some(bounds) = &bounds {
+                    let identity = (window_index, name.to_ascii_lowercase(), role.to_string(), bounds.clone());
+                    if !seen_controls.insert(identity) {
                         continue;
                     }
                 }
-                let key = (title.clone(), name.clone(), role.to_string());
+                let key = (window_index, name.to_ascii_lowercase(), role.to_string());
                 let match_index = *name_indexes
                     .entry(key)
                     .and_modify(|index| *index += 1)
                     .or_insert(0);
-                let bounds = element
-                    .CurrentBoundingRectangle()
-                    .ok()
-                    .map(|r| {
-                        format!(
-                            " at {},{} {}x{}",
-                            r.left,
-                            r.top,
-                            r.right.saturating_sub(r.left),
-                            r.bottom.saturating_sub(r.top)
-                        )
-                    })
-                    .unwrap_or_default();
+                let bounds = bounds.map(|bounds| format!(" at {bounds}")).unwrap_or_default();
                 output.push_str(&format!(
                     "  - {role} [match_index={match_index}]{bounds}: {}\n",
                     name.chars().take(180).collect::<String>()
@@ -2300,6 +2346,7 @@ fn click_accessible_element(
         let windows = root
             .FindAll(TreeScope_Children, &condition)
             .map_err(|e| format!("Could not list desktop windows: {e}"))?;
+        let mut seen_controls = std::collections::HashSet::new();
         let mut matches = Vec::new();
         for window_index in 0..windows.Length().unwrap_or(0).min(40) {
             let Ok(window) = windows.GetElement(window_index) else {
@@ -2344,19 +2391,17 @@ fn click_accessible_element(
                     {
                         continue;
                     }
-                    let bounds = element
-                        .CurrentBoundingRectangle()
-                        .ok()
-                        .map(|r| {
-                            format!(
-                                "{},{} {}x{}",
-                                r.left,
-                                r.top,
-                                r.right.saturating_sub(r.left),
-                                r.bottom.saturating_sub(r.top)
-                            )
-                        })
-                        .unwrap_or_else(|| "unknown bounds".into());
+                    let bounds = visible_control_bounds(&element);
+                    if bounds.as_deref() == Some("") {
+                        continue;
+                    }
+                    if let Some(bounds) = &bounds {
+                        let identity = (window_index, role.clone(), bounds.clone());
+                        if !seen_controls.insert(identity) {
+                            continue;
+                        }
+                    }
+                    let bounds = bounds.unwrap_or_else(|| "unknown bounds".into());
                     matches.push((element, title.clone(), role, bounds, window.CurrentNativeWindowHandle().ok()));
                 }
             }
@@ -2953,7 +2998,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_window","description":"Read ALL visible text and buttons of one app window directly, in reading order, with no screenshot and no clipboard. Pass part of the window title. Long windows come in pages: use offset to continue, or from_end true to read the newest text at the bottom, such as the latest chat message. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"offset":{"type":"integer"},"from_end":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"set_window_text","description":"Write text straight into a text box of another app window, with no clicking, no keystrokes and no clipboard, and optionally press its Send button. Pass part of the window title and the text. control_name is optional; use it to pick a text box by name (read_window lists them as [Edit]). submit true presses the Send button after writing. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"text":{"type":"string"},"control_name":{"type":"string"},"submit":{"type":"boolean"}},"required":["window_title","text"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window, such as Claude. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Call it first without run: it returns what the other window said and its newest command, and runs nothing. Read the whole message, then call with run=true only if that command is meant to be run now; the result is sent back there. Never retype the commands yourself, and never run them with run_shell. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"},"run":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Call it first without run: it returns what the other window said and its newest command, and runs nothing. Read the whole message, then call with run=true only if that command is meant to be run now; the result is sent back there. Never retype the commands yourself, and never run them with run_shell. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"},"run":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"move_mouse","description":"Move the mouse to preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_mouse","description":"Click at preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"]}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
@@ -2962,7 +3007,11 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"press_key","description":"Press one supported desktop key: enter, tab, escape, backspace, delete, space, left, right, up, down, home, or end. Confirm focus from a recent UI Automation result or screenshot; do not capture again if focus is already known. Desktop control must be enabled.","parameters":{"type":"object","properties":{"key":{"type":"string","enum":["enter","tab","escape","backspace","delete","space","left","right","up","down","home","end"]}},"required":["key"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"hotkey","description":"Press a short keyboard combination such as [\"ctrl\",\"l\"] or [\"ctrl\",\"a\"]. Confirm focus from a recent UI Automation result or screenshot; do not inspect again if focus is already known. Supported keys are ctrl, shift, alt, win, letters a-z, digits 0-9, enter, tab, escape, backspace, delete, space, arrows, home, end, and f1-f12. Desktop control must be enabled.","parameters":{"type":"object","properties":{"keys":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}},"required":["keys"],"additionalProperties":false}}}),
     ];
-    tools.extend(harness_tools::definitions()); tools.extend(window_tools::definitions()); tools.extend(multi_edit::definitions());
+    tools.extend(harness_tools::definitions());
+    #[cfg(windows)]
+    tools.push(rea::definition());
+    tools.extend(window_tools::definitions());
+    tools.extend(multi_edit::definitions());
     tools
 }
 
@@ -3034,17 +3083,29 @@ async fn agent_chat_inner(
     }
     let chat_started = Instant::now();
     let send = |body: &Value| client().map(|client| client.post(url.clone()).timeout(Duration::from_secs(900)).json(body).send());
-    let mut response = send(&body)?.await.map_err(|e| local_ai_error(&e))?;
-    // Some servers reject "required", so fall back to the normal setting.
-    if require_tool && !response.status().is_success() {
-        body["tool_choice"] = json!("auto");
-        response = send(&body)?.await.map_err(|e| local_ai_error(&e))?;
-    }
-    if !response.status().is_success() {
+    let response = send(&body)?.await.map_err(|e| local_ai_error(&e))?;
+    let response = if response.status().is_success() {
+        response
+    } else {
         let status = response.status();
         let detail = response.text().await.unwrap_or_default();
-        return Err(format!("Agent mode needs a model/API that supports OpenAI-compatible tool calling (HTTP {status}): {}", detail.chars().take(500).collect::<String>()));
-    }
+        // Only retry a rejected tool-choice parameter. Retrying a context or
+        // memory error sends the same oversized request to the model again.
+        let lower = detail.to_ascii_lowercase();
+        if !require_tool || !matches!(status.as_u16(), 400 | 422)
+            || (!lower.contains("tool_choice") && !lower.contains("tool choice"))
+        {
+            return Err(model_http_error(status, &detail));
+        }
+        body["tool_choice"] = json!("auto");
+        let fallback = send(&body)?.await.map_err(|e| local_ai_error(&e))?;
+        if !fallback.status().is_success() {
+            let status = fallback.status();
+            let detail = fallback.text().await.unwrap_or_default();
+            return Err(model_http_error(status, &detail));
+        }
+        fallback
+    };
     let result = response
         .json::<AgentChatResponse>()
         .await
@@ -3718,6 +3779,12 @@ if ($exact.Count -eq 1) {{
             }
             run_terminal_command(&directory, command, state)
         }
+        #[cfg(windows)]
+        "rea_inspect" => {
+            let folder = args.get("path").and_then(Value::as_str).ok_or("An application folder is required.")?;
+            let runtime = app.path().resource_dir().map_err(|_| "Could not find Orbit's runtime resources.")?.join("rea-runtime");
+            rea::inspect(&runtime, &resolve_user_path(folder)?, || state.require_running_turn())
+        }
         n if harness_tools::is_harness_tool(n) => {
             state.require_running_turn()?;
             harness_tools::run(n, &args, &user_home_directory()?, &resolve_user_path)
@@ -3823,7 +3890,7 @@ pub fn run() {
         })
         .manage(AgentState::default())
         .manage(MouseOverlayState::default())
-        .invoke_handler(tauri::generate_handler![take_relay_log, take_resume_flag, 
+        .invoke_handler(tauri::generate_handler![take_relay_log,
             app_build_info,
             read_image_data_url,
             check_for_update,
@@ -4028,42 +4095,28 @@ async fn detect_local_servers() -> Result<Vec<Value>, String> {
     Ok(found)
 }
 
+fn model_http_error(status: reqwest::StatusCode, body: &str) -> String {
+    let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let detail = json.pointer("/error/message")
+        .or_else(|| json.get("error"))
+        .or_else(|| json.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(body)
+        .trim();
+    let detail: String = detail.chars().take(500).collect();
+    if detail.is_empty() {
+        format!("Model service returned HTTP {status}.")
+    } else {
+        format!("Model service returned HTTP {status}: {detail}")
+    }
+}
+
 fn local_ai_error(e: &reqwest::Error) -> String {
     if e.is_connect() { "Could not reach local AI: no model is running at that address. Start your local server, or tap Connect a model.".to_string() } else { format!("Could not reach local AI: {e:?}") }
 }
 
 mod wait_tool;
 mod weather_tool;
-
-#[tauri::command]
-fn take_resume_flag() -> bool {
-    let path = std::env::temp_dir().join("orbit-resume.flag");
-    let fresh = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age.as_secs() < 1800);
-    std::fs::remove_file(&path).is_ok() && fresh
-}
-
-#[cfg(windows)]
-fn save_handoff(title_filter: &str, control_name: &str, state: &AgentState) -> Result<String, String> {
-    let ask = "Usage is almost out. Reply with only one code block, no nested fences. First line: # HANDOFF FILE. Last line: # END HANDOFF. Between them write a short handoff: goal, current state, git state, next steps, rules.";
-    set_window_text(title_filter, control_name, ask, true, state)?;
-    for _ in 0..25 {
-        std::thread::sleep(Duration::from_secs(7));
-        state.require_running_turn()?;
-        if let Some(doc) = copy_last_code_block(title_filter) {
-            let doc = doc.trim();
-            if doc.starts_with("# HANDOFF FILE") && doc.ends_with("# END HANDOFF") {
-                let path = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("orbit-handoff.md");
-                std::fs::write(&path, doc).map_err(|e| e.to_string())?;
-                return Ok(format!("USAGE LIMIT. Handoff saved to {}. ", path.display()));
-            }
-        }
-    }
-    Ok("USAGE LIMIT. No handoff reply arrived, nothing saved. ".into())
-}
 
 #[cfg(windows)]
 fn relay_read_only(block: &str) -> bool {
@@ -4171,22 +4224,28 @@ mod relay_intent_tests {
     use super::*;
     #[test]
     fn relay_asks_user_looks_only_at_the_end() {
-        assert!(relay_asks_user("Done.\nTyler, do you want to run this?\nCopy\nRead aloud\nRetry"));
+        assert!(relay_asks_user("Done.\nDo you want to run this?\nCopy\nRead aloud\nRetry"));
         assert!(!relay_asks_user("why? it looped.\na\nb\nc\nd\ne\nrun it\nRetry"));
     }
     #[test]
-    fn relay_trim_ran_is_callable() {
-        relay_trim_ran();
+    fn relay_stops_at_usage_banners() {
+        assert_eq!(relay_usage_limit("Older reply\nOver 93% of your session limit. Resets at noon."), Some("Over 93% of your session limit. Resets at noon."));
+        assert!(relay_usage_limit("You’ve hit your session limit.").is_some());
+        assert!(relay_usage_limit("You've used 20% of your limit.").is_none());
+        assert!(relay_usage_limit(&format!("Usage limit reached\n{}", "other text\n".repeat(30))).is_none());
     }
+
+    #[test]
+    fn model_error_keeps_provider_detail_without_relabeling_it() {
+        assert_eq!(model_http_error(reqwest::StatusCode::BAD_REQUEST, r#"{"error":{"message":"context length exceeded"}}"#),
+            "Model service returned HTTP 400 Bad Request: context length exceeded");
+    }
+
     #[test]
     fn relay_window_busy_sees_the_stop_button() {
         assert!(relay_window_busy("hi\n[Button] Stop response\nx"));
-        assert!(!relay_window_busy("press the Stop response button to stop")); assert!(!relay_window_busy(&format!("Stop response\n{}", "x\n".repeat(20)))); assert!(relay_window_busy(&format!("{}Claude is responding", "x\n".repeat(20))));
-    }
-    #[test]
-    fn relay_block_msg_counts_messages_before_the_block() {
-        assert_eq!(relay_block_msg("Copy to clipboard\nRetry\nCopy to clipboard\nRetry"), 1);
-        assert_eq!(relay_block_msg("Copy to clipboard\nRetry\nhello\nRetry"), 0);
+        assert!(relay_window_busy("hi\n[Button] Stop generating"));
+        assert!(!relay_window_busy("press the Stop response button to stop")); assert!(!relay_window_busy(&format!("Stop response\n{}", "x\n".repeat(20)))); assert!(relay_window_busy(&format!("{}Assistant is responding", "x\n".repeat(20))));
     }
     #[test]
     fn relay_round_description_needs_no_marker_word() {

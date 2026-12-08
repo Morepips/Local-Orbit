@@ -445,11 +445,11 @@ mod tests {
 
     #[test] fn memory_roundtrip_dedupe_forget() {
         let d = tmp("mem"); let m = Memory { path: d.join("m.tsv") };
-        assert!(m.remember("Tyler likes dark mode\nand tabs\there", "prefs").unwrap().contains("#1"));
+        assert!(m.remember("User likes dark mode\nand tabs\there", "prefs").unwrap().contains("#1"));
         assert!(m.remember("The repo is at C:\\dev\\local-orbit", "").unwrap().contains("#2"));
         assert!(m.remember("the repo is at c:\\dev\\local-orbit", "path").unwrap().contains("Already"));
         assert_eq!(m.load().len(), 2);
-        assert!(m.recall("dark mode", 5).starts_with("#1 [prefs]: Tyler likes dark mode\nand tabs\there"));
+        assert!(m.recall("dark mode", 5).starts_with("#1 [prefs]: User likes dark mode\nand tabs\there"));
         assert!(m.recall("repo", 5).contains("[path]"));
         assert_eq!(m.recall("zzz", 5), "No matching memories.");
         m.forget(1).unwrap();
