@@ -4307,9 +4307,11 @@ fn relay_read_only(block: &str) -> bool {
         let chained = l.contains([';', '&', '|', '(', ')', '{', '}', '$', '`', '>', '<', '@']);
         let risky = l.contains("--output") || l.contains("--ext-diff") || l.contains("--textconv") || l.contains("\\\\");
         let words: Vec<&str> = l.split_whitespace().collect();
-        let known = match words.as_slice() {
+        let orig: Vec<&str> = line.split_whitespace().collect();
+        let git_c = orig.len() >= 4 && orig[0].eq_ignore_ascii_case("git") && orig[1] == "-C" && !orig[2].starts_with('-') && matches!(words[3], "status" | "log");
+        let known = git_c || match words.as_slice() {
             ["git", "status" | "log", ..] => true,
-            [first, ..] => ["get-content", "select-string", "get-childitem", "get-item", "test-path", "get-date"].contains(first),
+            [first, ..] => ["get-content", "select-string", "get-childitem", "get-item", "test-path", "get-date", "hostname"].contains(first),
             [] => false,
         };
         known && !chained && !risky
@@ -4321,6 +4323,9 @@ mod relay_read_only_tests {
     #[test]
     fn only_plain_reads_pass() {
         assert!(super::relay_read_only("# note\ngit status\nGet-Content a.txt"));
+        assert!(super::relay_read_only("git -C C:\\dev\\local-orbit status -sb"));
+        assert!(super::relay_read_only("hostname"));
+        for bad in ["git -c core.pager=x status", "git -C C:\\dev\\x status; whoami", "git -C --exec-path status"] { assert!(!super::relay_read_only(bad), "{bad}"); }
         for bad in ["git status; whoami", "git log --output=x", "Get-Content (whoami)", "whoami", "git status\rwhoami"] {
             assert!(!super::relay_read_only(bad), "{bad}");
         }
