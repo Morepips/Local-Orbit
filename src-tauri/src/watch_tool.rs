@@ -68,23 +68,43 @@ fn file_contains(path: &Path, text: &str) -> Result<bool, String> {
 
 #[cfg(windows)]
 fn process_running(name: &str) -> Result<bool, String> {
-    use std::os::windows::process::CommandExt;
+    use windows::Win32::{
+        Foundation::{CloseHandle, ERROR_NO_MORE_FILES},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        },
+    };
     const ALLOWED_PUNCTUATION: &str = "._- ";
-    let mut name = name.trim().to_string();
+    let name = name.trim();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || ALLOWED_PUNCTUATION.contains(c)) {
         return Err("Use a plain program name such as cargo.exe.".into());
     }
-    if !name.contains(".") {
-        name.push_str(".exe");
+    let name = if name.contains('.') { name.to_owned() } else { format!("{name}.exe") };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .map_err(|error| format!("Could not list programs: {error}"))?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let result = unsafe {
+        let mut status = Process32FirstW(snapshot, &mut entry);
+        while status.is_ok() {
+            let len = entry.szExeFile.iter().position(|&unit| unit == 0).unwrap_or(entry.szExeFile.len());
+            let executable = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if executable.eq_ignore_ascii_case(&name) {
+                break;
+            }
+            status = Process32NextW(snapshot, &mut entry);
+        }
+        let _ = CloseHandle(snapshot);
+        status
+    };
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => Ok(false),
+        Err(error) => Err(format!("Could not list programs: {error}")),
     }
-    let filter = format!("IMAGENAME eq {name}");
-    let output = std::process::Command::new("tasklist")
-        .args(["/FI", filter.as_str(), "/NH", "/FO", "CSV"])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map_err(|e| format!("Could not list programs: {e}"))?;
-    let listing = String::from_utf8_lossy(&output.stdout).to_lowercase();
-    Ok(listing.contains(&format!("\"{}\"", name.to_lowercase())))
 }
 
 #[cfg(not(windows))]

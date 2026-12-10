@@ -1816,7 +1816,7 @@ fn set_window_text(_title_filter: &str, _control_name: &str, _text: &str, _submi
 fn window_page_text(title_filter: &str) -> Result<(String, String, isize), String> {
     match window_page_text_uia(title_filter) {
         Err(e) if e.starts_with("This window has no readable page text") || e.starts_with("This window does not expose its page text") => {
-            let text = read_window_text(title_filter, 0, true)?;
+            let text = read_window_text(title_filter, 0, true, None)?;
             let key = title_filter.trim().to_lowercase().bytes().fold(7isize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as isize));
             Ok((title_filter.trim().to_string(), text, key))
         }
@@ -2133,7 +2133,16 @@ fn relay_round(_title_filter: &str, _control_name: &str, _wait_secs: u64, _run: 
 }
 
 #[cfg(windows)]
-fn read_window_text(title_filter: &str, offset: usize, from_end: bool) -> Result<String, String> {
+fn read_window_text(
+    title_filter: &str,
+    offset: usize,
+    from_end: bool,
+    document_tail: Option<usize>,
+) -> Result<String, String> {
+    use windows::Win32::UI::Accessibility::{
+        TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+    };
+
     const PAGE: usize = 6000;
     let wanted = title_filter.trim().to_lowercase();
     if wanted.is_empty() {
@@ -2150,20 +2159,22 @@ fn read_window_text(title_filter: &str, offset: usize, from_end: bool) -> Result
             .FindAll(TreeScope_Children, &condition)
             .map_err(|e| format!("Could not list desktop windows: {e}"))?;
         let mut best = None;
+        let mut matches_orbit = false;
         for index in 0..windows.Length().unwrap_or(0).min(80) {
             let Ok(window) = windows.GetElement(index) else {
                 continue;
             };
+            let title = window.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+            let lower = title.to_lowercase();
+            if title.trim().is_empty() || !lower.contains(&wanted) {
+                continue;
+            }
             if window
                 .CurrentProcessId()
                 .map(|pid| pid as u32 == std::process::id())
                 .unwrap_or(false)
             {
-                continue;
-            }
-            let title = window.CurrentName().map(|n| n.to_string()).unwrap_or_default();
-            let lower = title.to_lowercase();
-            if title.trim().is_empty() || !lower.contains(&wanted) {
+                matches_orbit = true;
                 continue;
             }
             let score = if lower == wanted { 2 } else if lower.starts_with(&wanted) { 1 } else { 0 };
@@ -2172,6 +2183,9 @@ fn read_window_text(title_filter: &str, offset: usize, from_end: bool) -> Result
             }
         }
         let Some((_, window, title)) = best else {
+            if matches_orbit {
+                return Err("That title matches Orbit itself. Supply the title of another app window.".into());
+            }
             return Err(format!(
                 "No open window has a title containing \"{}\". Use focus_app or inspect_desktop to find the exact name.",
                 title_filter.trim().chars().take(80).collect::<String>()
@@ -2185,15 +2199,33 @@ fn read_window_text(title_filter: &str, offset: usize, from_end: bool) -> Result
             let Ok(element) = items.GetElement(i) else {
                 continue;
             };
+            let role = element
+                .CurrentControlType()
+                .map(|kind| control_role(kind.0))
+                .unwrap_or("Control");
+            if let Some(limit) = document_tail.filter(|_| role == "Document") {
+                if element.CurrentIsPassword().is_ok_and(|value| !value.as_bool()) {
+                    let text = element
+                        .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                        .and_then(|pattern| pattern.DocumentRange())
+                        .and_then(|range| {
+                            range.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &range, TextPatternRangeEndpoint_End)?;
+                            range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -(limit as i32))?;
+                            range.GetText(limit as i32)
+                        });
+                    if let Ok(text) = text {
+                        let text = text.to_string();
+                        if !text.trim().is_empty() {
+                            return Ok(text);
+                        }
+                    }
+                }
+            }
             let name = element.CurrentName().map(|n| n.to_string()).unwrap_or_default();
             let name = name.trim();
             if name.is_empty() {
                 continue;
             }
-            let role = element
-                .CurrentControlType()
-                .map(|kind| control_role(kind.0))
-                .unwrap_or("Control");
             let line = match role {
                 "Text" => name.to_string(),
                 "Button" | "Hyperlink" | "MenuItem" | "TabItem" | "CheckBox" | "RadioButton"
@@ -2231,7 +2263,7 @@ fn read_window_text(title_filter: &str, offset: usize, from_end: bool) -> Result
 }
 
 #[cfg(not(windows))]
-fn read_window_text(_title_filter: &str, _offset: usize, _from_end: bool) -> Result<String, String> {
+fn read_window_text(_title_filter: &str, _offset: usize, _from_end: bool, _document_tail: Option<usize>) -> Result<String, String> {
     Err("Reading a window needs Windows.".into())
 }
 
@@ -3793,7 +3825,7 @@ if ($exact.Count -eq 1) {{
         "inspect_desktop" => inspect_desktop_ui(args.get("window_title").and_then(Value::as_str)),
         "relay_round" => relay_round(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(20), args.get("run").and_then(Value::as_bool).unwrap_or(false), state),
         "set_window_text" => set_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("text").and_then(Value::as_str).ok_or("Text is required.")?, args.get("submit").and_then(Value::as_bool).unwrap_or(false), state),
-        "read_window" => read_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize, args.get("from_end").and_then(Value::as_bool).unwrap_or(false)),
+        "read_window" => read_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize, args.get("from_end").and_then(Value::as_bool).unwrap_or(false), None),
         "click_ui_element" => {
             let requested_name = args
                 .get("name")

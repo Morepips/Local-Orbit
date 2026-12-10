@@ -114,7 +114,7 @@ impl Memory {
 pub fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
 // ---------------------------------------------------------------- regex
-// Small backtracking matcher: literals . [set] [^set] \d \w \s \b-less,
+// Small pattern matcher: literals . [set] [^set] \d \w \s \b-less,
 // * + ? (greedy), ^ $, and top-level | alternation. No groups.
 
 #[derive(Debug, Clone)]
@@ -122,7 +122,14 @@ enum Atom { Any, Lit(char), Set(Vec<(char, char)>, bool) }
 #[derive(Debug, Clone)]
 struct Piece { atom: Atom, min: usize, max: usize }
 #[derive(Debug, Clone)]
-struct Branch { start: bool, end: bool, pieces: Vec<Piece> }
+struct Branch {
+    start: bool,
+    end: bool,
+    pieces: Vec<Piece>,
+    literal: Option<String>,
+    prefix: String,
+    suffix: String,
+}
 pub struct Regex { branches: Vec<Branch>, fold: bool }
 
 fn class_for(c: char) -> Option<(Vec<(char, char)>, bool)> {
@@ -142,13 +149,13 @@ impl Regex {
         if pattern.is_empty() { return Err("The pattern is empty.".into()); }
         let chars: Vec<char> = pattern.chars().collect();
         let mut branches = Vec::new();
-        let mut cur = Branch { start: false, end: false, pieces: Vec::new() };
+        let mut cur = Branch { start: false, end: false, pieces: Vec::new(), literal: None, prefix: String::new(), suffix: String::new() };
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
             i += 1;
             let atom = match c {
-                '|' => { branches.push(cur); cur = Branch { start: false, end: false, pieces: Vec::new() }; continue; }
+                '|' => { branches.push(cur); cur = Branch { start: false, end: false, pieces: Vec::new(), literal: None, prefix: String::new(), suffix: String::new() }; continue; }
                 '^' if cur.pieces.is_empty() => { cur.start = true; continue; }
                 '$' if i == chars.len() || chars[i] == '|' => { cur.end = true; continue; }
                 '.' => Atom::Any,
@@ -191,6 +198,24 @@ impl Regex {
             cur.pieces.push(Piece { atom, min, max });
         }
         branches.push(cur);
+        if !ignore_case {
+            for branch in &mut branches {
+                let literal = |piece: &Piece| match piece {
+                    Piece { atom: Atom::Lit(character), min: 1, max: 1 } => Some(*character),
+                    _ => None,
+                };
+                branch.literal = branch.pieces.iter().map(literal).collect();
+                if branch.literal.is_none() {
+                    if branch.start {
+                        branch.prefix = branch.pieces.iter().map_while(literal).collect();
+                    }
+                    if branch.end {
+                        let suffix: Vec<_> = branch.pieces.iter().rev().map_while(literal).collect();
+                        branch.suffix = suffix.into_iter().rev().collect();
+                    }
+                }
+            }
+        }
         Ok(Regex { branches, fold: ignore_case })
     }
     fn atom_matches(&self, atom: &Atom, c: char) -> bool {
@@ -205,21 +230,94 @@ impl Regex {
             }
         }
     }
-    fn run(&self, pieces: &[Piece], text: &[char], pos: usize, need_end: bool) -> bool {
-        let Some((piece, rest)) = pieces.split_first() else { return !need_end || pos == text.len() };
-        let mut count = 0;
-        while count < piece.max && pos + count < text.len() && self.atom_matches(&piece.atom, text[pos + count]) { count += 1; }
-        loop {
-            if count >= piece.min && self.run(rest, text, pos + count, need_end) { return true; }
-            if count == 0 || count <= piece.min { return false; }
-            count -= 1;
+    fn try_match(
+        &self,
+        pieces: &[Piece],
+        text: &[char],
+        end: bool,
+        budget: &mut usize,
+    ) -> Option<bool> {
+        *budget = budget.checked_sub(1)?;
+        let Some((piece, rest)) = pieces.split_first() else {
+            return Some(!end || text.is_empty());
+        };
+        let mut matched = 0;
+        for character in text.iter().take(piece.max) {
+            *budget = budget.checked_sub(1)?;
+            if !self.atom_matches(&piece.atom, *character) {
+                break;
+            }
+            matched += 1;
         }
+        for count in (piece.min..=matched).rev() {
+            if self.try_match(rest, &text[count..], end, budget)? {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
+
+    fn matches_branch(&self, branch: &Branch, text: &[char]) -> bool {
+        if branch.pieces.iter().all(|piece| piece.min == 1 && piece.max == 1) {
+            let width = branch.pieces.len();
+            let Some(last) = text.len().checked_sub(width) else { return false };
+            let first = if branch.end { last } else { 0 };
+            let last = if branch.start { 0 } else { last };
+            return (first..=last).any(|offset| branch.pieces.iter()
+                .zip(&text[offset..offset + width])
+                .all(|(piece, character)| self.atom_matches(&piece.atom, *character)));
+        }
+
+        // Most lines settle quickly. Cap both the recursion depth and work
+        // before switching to the iterative matcher for ambiguous patterns.
+        if branch.pieces.len() <= 64 {
+            let mut budget = text.len().saturating_mul(2).saturating_add(64);
+            let starts = if branch.start { 0 } else { text.len() };
+            for offset in 0..=starts {
+                match self.try_match(&branch.pieces, &text[offset..], branch.end, &mut budget) {
+                    Some(true) => return true,
+                    Some(false) if offset == starts => return false,
+                    Some(false) => {}
+                    None => break,
+                }
+            }
+        }
+
+        // Work backwards from the end of the pattern. Each position is visited
+        // once per piece, even when several repetitions can match the same text.
+        let mut next = vec![!branch.end; text.len() + 1];
+        next[text.len()] = true;
+        let mut current = vec![false; next.len()];
+        for piece in branch.pieces.iter().rev() {
+            let optional = piece.min == 0;
+            let repeats = piece.max > 1;
+            current[text.len()] = optional && next[text.len()];
+            for (index, character) in text.iter().enumerate().rev() {
+                current[index] = (optional && next[index])
+                    || (self.atom_matches(&piece.atom, *character)
+                        && (next[index + 1] || (repeats && current[index + 1])));
+            }
+            std::mem::swap(&mut next, &mut current);
+        }
+        if branch.start { next[0] } else { next.into_iter().any(|value| value) }
+    }
+
     pub fn is_match(&self, line: &str) -> bool {
-        let text: Vec<char> = line.chars().collect();
-        self.branches.iter().any(|b| {
-            if b.start { return self.run(&b.pieces, &text, 0, b.end); }
-            (0..=text.len()).any(|s| self.run(&b.pieces, &text, s, b.end))
+        let characters = std::cell::OnceCell::new();
+        self.branches.iter().any(|branch| {
+            if let Some(literal) = &branch.literal {
+                return match (branch.start, branch.end) {
+                    (true, true) => line == literal,
+                    (true, false) => line.starts_with(literal),
+                    (false, true) => line.ends_with(literal),
+                    (false, false) => line.contains(literal),
+                };
+            }
+            if !line.starts_with(&branch.prefix) || !line.ends_with(&branch.suffix) {
+                return false;
+            }
+            let text: &Vec<char> = characters.get_or_init(|| line.chars().collect());
+            self.matches_branch(branch, text)
         })
     }
 }
@@ -486,6 +584,10 @@ mod tests {
         assert!(Regex::new("[a-c]x", true).unwrap().is_match("Bx"));
         assert!(!t("a+b", "b") && t("a+b", "aaab"));
         assert!(t("x*y", "y"));
+        assert!(t("^.*blue.+copper$", "amber blue and copper"));
+        assert!(!t("^.*blue.+copper$", "amber blue and copper!"));
+        assert!(t("^a?b*$", "") && !t("^a+b*$", ""));
+        assert!(t("^é.$", "éñ"));
         assert!(Regex::new("(a)", false).is_err());
         assert!(Regex::new("*a", false).is_err());
         assert!(Regex::new("[abc", false).is_err());

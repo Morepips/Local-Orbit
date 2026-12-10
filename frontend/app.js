@@ -522,7 +522,20 @@ function recentAgentContext(turnStart, retryMessage) {
   const user = messages[turnStart];
   const trace = messages.slice(turnStart + 1);
   const rounds = trace.flatMap((message, index) => message.tool_calls?.length ? [index] : []);
-  const recent = trace.slice(rounds.at(-4) ?? 0);
+  // Keep the last four rounds intact. Retain extra text-only rounds when
+  // inexpensive so the model can see successful steps from the same request.
+  let start = rounds.at(-4) ?? 0;
+  let remaining = 6000;
+  for (let round = rounds.length - 5; round >= Math.max(0, rounds.length - 12); round -= 1) {
+    const candidate = rounds[round];
+    const batch = trace.slice(candidate, start);
+    if (batch.some((item) => typeof item.content !== 'string' && item.content != null)) break;
+    const size = JSON.stringify(batch).length;
+    if (size > remaining) break;
+    start = candidate;
+    remaining -= size;
+  }
+  const recent = trace.slice(start);
   const system = retryMessage ? { ...messages[0], content: messages[0].content + '\n\n' + retryMessage } : messages[0];
   return [system, withEarlierTurns(user, priorConversation), ...recent];
 }
@@ -851,7 +864,7 @@ function safeArgs(s) { try { return JSON.parse(s || '{}') || {}; } catch { retur
 function toolTitle(call) {
   const args = safeArgs(call.function.arguments);
   const name = call.function.name;
-  const title = ({ rea_inspect: 'Inspect JavaScript app with REA', search_web: 'Search the web', read_public_page: 'Read public page', get_weather: 'Get weather', wait_for_window: 'Wait for window', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', run_shell: 'Run PowerShell command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
+  const title = ({ glob_files: 'Match file paths', grep_files: 'Search file contents', git_read: 'Read Git repository', multi_edit: 'Apply file edits', wait_for_condition: 'Wait for condition', app_state: 'List open windows', watch_chat: 'Read window text', plan: 'Update plan', memory: 'Use memory', clipboard: 'Use clipboard', background: 'Manage background job', rea_inspect: 'Inspect JavaScript app with REA', search_web: 'Search the web', read_public_page: 'Read public page', get_weather: 'Get weather', wait_for_window: 'Wait for window', open_spotify: 'Open Spotify search', open_youtube: 'Open YouTube search', list_files: 'List folder', read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file', find_files: 'Find files', run_terminal: 'Run terminal command', run_shell: 'Run PowerShell command', capture_screen: 'Capture screen', inspect_desktop: 'Inspect desktop controls', focus_app: 'Focus or open app', click_ui_element: 'Use desktop control', move_mouse: 'Move mouse', click_mouse: 'Click mouse', scroll_mouse: 'Scroll screen', type_text: 'Type text', press_key: 'Press key', hotkey: 'Press key combination' })[name] || 'Agent tool request';
   let detail = '';
   if (name === 'run_terminal') detail = `Working directory: ${String(args.working_directory || homeDirectory).replace(/^\\\\\?\\/, '')}\n\n${args.command || ''}`;
   else if (name === 'read_file' && (args.start_line !== undefined || args.line_count !== undefined)) {
@@ -986,9 +999,17 @@ async function executeToolCall(call, card, approved, generation = conversationGe
   const visualAction = ['capture_screen', 'inspect_desktop', 'focus_app', 'click_element', 'click_ui_element', 'move_mouse', 'click_mouse', 'scroll_mouse', 'type_text', 'press_key', 'hotkey'].includes(call.function.name);
   const verifyMouseAction = observeAfterAction && ['click_mouse', 'scroll_mouse'].includes(call.function.name);
   if (visualAction) mouseOverlayToken += 1;
+  let invocationStartedAt;
+  let invocationMs;
   const setStatus = (text, failed = false) => {
     const state = card.querySelector('.tool-activity-status');
-    if (state) state.textContent = text;
+    if (state) {
+      const duration = invocationMs === undefined ? '' : invocationMs < 1000
+        ? ` · ${invocationMs} ms`
+        : ` · ${(invocationMs / 1000).toFixed(1)} s`;
+      state.dataset.status = text;
+      state.textContent = text + duration;
+    }
     if (failed) { card.open = true; card.classList.add('failed'); }
   };
   try {
@@ -998,6 +1019,7 @@ async function executeToolCall(call, card, approved, generation = conversationGe
       await showDesktopStatus(desktopActionLabel(call), generation, controlsInput);
     }
     if (generation !== conversationGeneration) return 'Stopped by user before the action.';
+    invocationStartedAt = performance.now();
     const result = desktopAction || screenReadAction
       ? await invokeWithTimeout(
         'execute_agent_tool',
@@ -1005,6 +1027,7 @@ async function executeToolCall(call, card, approved, generation = conversationGe
         call.function.name === 'type_text' ? 45000 : undefined,
       )
       : await invoke('execute_agent_tool', { name: call.function.name, arguments: call.function.arguments, approved, turnId: generation });
+    invocationMs = Math.round(performance.now() - invocationStartedAt);
     if (generation !== conversationGeneration) {
       setStatus('Stopped');
       const noteText = 'The in-flight action returned after Stop was pressed. Orbit will not continue to another action.';
@@ -1053,7 +1076,10 @@ async function executeToolCall(call, card, approved, generation = conversationGe
     return String(result);
   } catch (error) {
     const result = 'Tool error: ' + String(error);
-        setStatus('Failed', true);
+    if (invocationStartedAt !== undefined && invocationMs === undefined) {
+      invocationMs = Math.round(performance.now() - invocationStartedAt);
+    }
+    setStatus('Failed', true);
         const output = document.createElement('pre'); output.className = 'tool-output'; output.textContent = result; addCopyButton(output, result, 'Copy tool error'); content.append(output);
     addActivity('Tool failed: ' + String(error));
     if (desktopAction && /timed out after/.test(String(error))) pauseForUncertainDesktopAction(activeAssistantPlaceholder, error);
@@ -1508,9 +1534,10 @@ rules.push("When the request is vague or points at something it does not describ
     }
     if (screenContext) messages.push(screenContext);
     roundsWithoutProgress = madeProgress ? 0 : roundsWithoutProgress + 1;
-    const toolStates = [...toolGroup.items.querySelectorAll('.tool-activity-status')].map((item) => item.textContent);
-    const lastState = toolStates[toolStates.length - 1]; const allCompleted = toolStates.length > 0 && lastState === 'Completed' && toolStates.every((state) => state === 'Completed' || state === 'Failed');
-    const needsAttention = lastState === 'Failed' || toolStates.includes('Denied');
+    const toolStates = [...toolGroup.items.querySelectorAll('.tool-activity-status')].map((item) => item.dataset.status || item.textContent);
+    const lastState = toolStates.at(-1);
+    const allCompleted = toolStates.length > 0 && toolStates.every((state) => state === 'Completed');
+    const needsAttention = toolStates.includes('Failed');
     const actionCount = toolStates.length || toolGroup.calls.length;
     const commandCount = toolGroup.calls.filter((call) => isShellTool(call.function.name)).length;
     const usedBrowser = toolGroup.calls.some((call) => ['open_spotify', 'open_youtube'].includes(call.function.name));
@@ -1523,7 +1550,7 @@ rules.push("When the request is vague or points at something it does not describ
         : usedBrowser ? 'Used the browser'
           : toolGroup.commandsOnly ? `Done \u00b7 ${actionCount} step${actionCount === 1 ? '' : 's'}`
             : `Done \u00b7 ${actionCount} step${actionCount === 1 ? '' : 's'}`
-      : failedCard?.querySelector('.tool-activity-status')?.textContent === 'Failed'
+      : failedCard
         ? ['Run terminal command', 'Run PowerShell command'].includes(failedCard.querySelector('.tool-activity-summary span')?.textContent) ? 'Command failed' : 'Tool failed'
         : denied ? 'Action denied' : needsAttention ? 'Needs attention'
           : toolGroup.commandsOnly ? 'Running commands…' : 'Using tools…';
