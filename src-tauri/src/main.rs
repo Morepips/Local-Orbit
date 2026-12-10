@@ -3169,7 +3169,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Orbit looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_files","description":"List the files and folders immediately inside a path. Relative paths start from the user's home directory; absolute paths can point anywhere the user account can access.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file (maximum 512 KB, output capped at 12 KB). Use start_line and line_count to read a small excerpt around a find_files match or continue a truncated read. Relative paths start from the user's home directory.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1,"description":"First line to read, counting from 1."},"line_count":{"type":"integer","minimum":1,"description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. Missing parent folders are created automatically. Relative paths start from the user's home directory. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"edit_file","description":"Change one part of an existing text file without rewriting the rest. old_text must match exactly once. Relative paths start from the user's home directory. The user reviews each edit unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"wait_for_window","description":"Wait until a window whose title contains the given text appears, up to a timeout in seconds (default 10, max 30). Use it after opening an app and before typing or clicking. Returns whether it appeared.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"timeout_secs":{"type":"integer","minimum":1,"maximum":30}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"wait_for_condition","description":"Wait until something happens, for up to 60 seconds, then report. Conditions: file_exists (target is a path), file_contains (target is a path and text is what to look for, case-insensitive, checks the last 1 MB), process_exited (target is a program name such as cargo.exe). If it says not yet, call it again to keep waiting. Use it to watch a build or download finish instead of guessing.","parameters":{"type":"object","properties":{"condition":{"type":"string","enum":["file_exists","file_contains","process_exited"]},"target":{"type":"string"},"text":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":60}},"required":["condition","target"],"additionalProperties":false}}}),
@@ -3343,65 +3343,48 @@ fn agent_home_directory() -> Result<String, String> {
 
 fn resolve_wait_path(value: &str) -> Result<PathBuf, String> {
     let candidate = Path::new(value.trim());
-    if value.trim().is_empty() {
+    if candidate.as_os_str().is_empty() {
         return Err("Provide a file or folder path.".into());
     }
-    if !candidate.is_absolute()
-        && candidate
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_)))
-    {
+    if candidate.is_absolute() {
+        return Ok(candidate.to_path_buf());
+    }
+
+    let relative = candidate.strip_prefix("~").unwrap_or(candidate);
+    // Reparse after stripping the tilde because its suffix can start with a drive prefix.
+    if relative.has_root() || matches!(relative.components().next(), Some(Component::Prefix(_))) {
         return Err("Use a full absolute path or a path relative to your home folder.".into());
     }
-    if candidate.is_absolute() {
-        Ok(candidate.to_path_buf())
-    } else {
-        Ok(user_home_directory()?.join(candidate))
-    }
+    Ok(user_home_directory()?.join(relative))
 }
 
 fn resolve_user_path(value: &str) -> Result<PathBuf, String> {
-    let candidate = Path::new(value.trim());
-    if value.trim().is_empty() {
-        return Err("Provide a file or folder path.".into());
-    }
-    if !candidate.is_absolute()
-        && candidate
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_)))
-    {
-        return Err("Use a full absolute path or a path relative to your home folder.".into());
-    }
-    let joined = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        user_home_directory()?.join(candidate)
-    };
-    joined
+    resolve_wait_path(value)?
         .canonicalize()
         .map_err(|e| format!("Could not access that path: {e}"))
 }
 
 fn resolve_write_destination(value: &str) -> Result<PathBuf, String> {
-    let candidate = Path::new(value.trim());
-    if value.trim().is_empty()
-        || (!candidate.is_absolute()
-            && candidate
-                .components()
-                .any(|c| matches!(c, Component::Prefix(_))))
-    {
-        return Err("Use a full absolute path or a path relative to your home folder.".into());
+    let joined = resolve_wait_path(value)?;
+    let mut existing = joined.parent().ok_or("Choose a file path.")?;
+    let mut missing = Vec::new();
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(existing.file_name().ok_or("Could not access the destination folder.")?);
+                existing = existing.parent().ok_or("Could not access the destination folder.")?;
+            }
+            Err(error) => return Err(format!("Could not access the destination folder: {error}")),
+        }
     }
-    let joined = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        user_home_directory()?.join(candidate)
-    };
-    let parent = joined
-        .parent()
-        .ok_or("Choose a file path.")?
+    let mut parent = existing
         .canonicalize()
         .map_err(|e| format!("Could not access the destination folder: {e}"))?;
+    if !parent.is_dir() {
+        return Err("The destination's parent must be a folder.".into());
+    }
+    parent.extend(missing.into_iter().rev());
     let name = joined
         .file_name()
         .ok_or("Choose a file path, not a folder path.")?;
@@ -3422,6 +3405,43 @@ fn resolve_write_destination(value: &str) -> Result<PathBuf, String> {
         Err(error) => return Err(format!("Could not inspect destination: {error}")),
     }
     Ok(destination)
+}
+
+#[cfg(test)]
+mod file_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_a_file_inside_missing_folders() {
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let unique = format!(
+            "orbit-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = base.join(unique).join("nested").join("a.txt");
+        assert_eq!(resolve_write_destination(path.to_str().unwrap()).unwrap(), path);
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn tilde_and_plain_relative_paths_use_the_home_folder() {
+        let home = user_home_directory().unwrap();
+        let expected = home.join("orbit-path-test.txt");
+        assert_eq!(resolve_wait_path("~/orbit-path-test.txt").unwrap(), expected);
+        assert_eq!(resolve_wait_path("orbit-path-test.txt").unwrap(), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_paths_with_an_implicit_drive_or_drive_directory() {
+        for path in [r"\orbit-path-test.txt", r"C:orbit-path-test.txt", r"~\C:orbit-path-test.txt"] {
+            assert!(resolve_wait_path(path).is_err(), "{path}");
+        }
+    }
 }
 
 fn read_capped<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
@@ -3818,6 +3838,12 @@ if ($exact.Count -eq 1) {{
                 return Err("File writes are limited to 512 KB.".into());
             }
             let destination = resolve_write_destination(path)?;
+            state.require_running_turn()?;
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Could not create the parent folder: {e}"))?;
+            }
+            state.require_running_turn()?;
             fs::write(&destination, content)
                 .map_err(|e| format!("Could not write the file: {e}"))?;
             Ok(format!("Wrote {} bytes to {}", content.len(), path))
