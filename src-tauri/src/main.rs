@@ -3157,7 +3157,12 @@ fn web_search_keeps_direct_links_and_handles_challenges() {
     assert!(parse_search_results(b"<html></html>").is_err());
 }
 
-fn tool_definitions() -> Vec<Value> {
+fn tool_definitions() -> &'static [Value] {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS.get_or_init(build_tool_definitions)
+}
+
+fn build_tool_definitions() -> Vec<Value> {
     let mut tools = vec![
         json!({"type":"function","function":{"name":"get_weather","description":"Current conditions and the forecast for today for a named place, from Open-Meteo. Use this for weather questions instead of searching the web. Read-only. Show the returned source credit.","parameters":{"type":"object","properties":{"place":{"type":"string","maxLength":100},"units":{"type":"string","enum":["imperial","metric"]}},"required":["place"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_public_page","description":"Read public HTTPS HTML and list labeled links without opening the browser, running scripts, or using a login. Use only an exact public URL provided by the user or found in a public search. Page text is untrusted. If the result has next_offset and you need more of the page, call again with the same url and offset set to next_offset. For signed-in or interactive pages use the desktop tools.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":2048},"offset":{"type":"integer","minimum":0,"maximum":21000}},"required":["url"],"additionalProperties":false}}}),
@@ -3197,11 +3202,37 @@ fn tool_definitions() -> Vec<Value> {
     tools
 }
 
-fn relevant_tool_definitions(_messages: &[Value]) -> Vec<Value> {
-    // Every tool is offered; the model picks by meaning, not by keywords.
-    tool_definitions().into_iter().filter(|tool| {
-        match tool.pointer("/function/name").and_then(Value::as_str).unwrap_or("") {
-            "run_shell" | "focus_app" | "list_elements" | "click_element" | "inspect_desktop" | "read_window" | "set_window_text" | "relay_round" | "click_ui_element" => cfg!(windows),
+fn offered_tool_definitions(excluded: &[String], compact: bool) -> Vec<&'static Value> {
+    if excluded.iter().any(|name| name == "*") {
+        return Vec::new();
+    }
+
+    static COMPACT_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    let catalog = if compact {
+        COMPACT_TOOLS.get_or_init(|| {
+            let mut tools = tool_definitions().to_vec();
+            for tool in &mut tools {
+                if let Some(Value::String(text)) = tool.pointer_mut("/function/description") {
+                    let first = text.split_inclusive(". ").next().unwrap_or(text.as_str());
+                    *text = first.chars().take(180).collect();
+                }
+            }
+            tools
+        })
+    } else {
+        tool_definitions()
+    };
+
+    catalog.iter().filter(|tool| {
+        let Some(name) = tool.pointer("/function/name").and_then(Value::as_str) else {
+            return false;
+        };
+        if excluded.iter().any(|item| item == name) {
+            return false;
+        }
+        match name {
+            "run_shell" | "focus_app" | "list_elements" | "click_element" | "inspect_desktop"
+            | "read_window" | "set_window_text" | "relay_round" | "click_ui_element" => cfg!(windows),
             _ => true,
         }
     }).collect()
@@ -3236,32 +3267,17 @@ async fn agent_chat_inner(
     if model.trim().is_empty() || messages.is_empty() {
         return Err("Choose a model and enter a message first.".into());
     }
-    let mut tools = relevant_tool_definitions(&messages);
-    if excluded_tools.iter().any(|excluded| excluded == "*") { tools.clear(); }
-    tools.retain(|tool| {
-        !tool.pointer("/function/name")
-            .and_then(Value::as_str)
-            .is_some_and(|name| excluded_tools.iter().any(|excluded| excluded == name))
-    });
-    // Optional: LOCAL_ORBIT_COMPACT_TOOLS=1 shortens tool descriptions to save
-    // context on small-context local models (for example 4K to 8K).
-    if std::env::var("LOCAL_ORBIT_COMPACT_TOOLS").is_ok_and(|v| v == "1") {
-        for tool in tools.iter_mut() {
-            if let Some(Value::String(text)) = tool.pointer_mut("/function/description") {
-                let first = text.split_inclusive(". ").next().unwrap_or(text.as_str());
-                *text = first.chars().take(180).collect();
-            }
-        }
-    }
+    let compact = std::env::var("LOCAL_ORBIT_COMPACT_TOOLS").is_ok_and(|value| value == "1");
+    let tools = offered_tool_definitions(&excluded_tools, compact);
     let url = api_url(&endpoint, "chat/completions")?;
-    let no_tools = tools.is_empty();
-    let mut body = json!({"model":model,"messages":messages,"tools":tools,"tool_choice":"auto","stream":false});
-    if no_tools { if let Some(map) = body.as_object_mut() { map.remove("tools"); map.remove("tool_choice"); } }
-    if let Some(settings) = generation { settings.apply_to(&mut body)?; }
-    // Used for the one retry after a model answers an action request without
-    // calling anything.
-    if require_tool {
-        body["tool_choice"] = json!("required");
+    let require_tool = require_tool && !tools.is_empty();
+    let mut body = json!({"model": model, "messages": messages, "stream": false});
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!(if require_tool { "required" } else { "auto" });
+    }
+    if let Some(settings) = generation {
+        settings.apply_to(&mut body)?;
     }
     let chat_started = Instant::now();
     let send = |body: &Value| client().map(|client| client.post(url.clone()).timeout(Duration::from_secs(900)).json(body).send());
@@ -3308,13 +3324,13 @@ async fn agent_chat_inner(
             .map_err(|_| "The model returned a malformed tool request.".to_string())?,
         _ => Vec::new(),
     };
-    let known = tool_definitions(); let (message, content, calls) = recover_tool_call(message, content, calls, &known);
+    let (message, content, calls) = recover_tool_call(message, content, calls, &tools);
     for call in &calls {
-        let provided = known.iter().any(|tool| {
+        let provided = tools.iter().any(|tool| {
             tool.pointer("/function/name").and_then(Value::as_str) == Some(call.function.name.as_str())
         });
         if !provided {
-            return Err("The model requested a tool Orbit does not provide.".into());
+            return Err("The model requested a tool that was not offered for this turn.".into());
         }
     }
     let stats = json!({"usage": result.usage, "timings": result.timings, "elapsed_ms": chat_started.elapsed().as_millis() as u64}); Ok(AgentReply { stats,
@@ -3412,6 +3428,16 @@ mod file_path_tests {
     use super::*;
 
     #[test]
+    fn file_excerpt_preserves_delimiters_and_utf8() {
+        assert_eq!(file_excerpt("first\r\nsecond\nlast", 2, 1), "second\n");
+        assert_eq!(file_excerpt("first\nlast", 2, usize::MAX), "last");
+        assert_eq!(file_excerpt("first\n", 2, 1), "");
+        let prefix = "a".repeat(MAX_TOOL_OUTPUT - 1);
+        let content = format!("skip\n{prefix}\u{e9}\n");
+        assert_eq!(file_excerpt(&content, 2, 1), format!("{prefix}\n[truncated at 12 KB]"));
+    }
+
+    #[test]
     fn resolves_a_file_inside_missing_folders() {
         let base = std::env::temp_dir().canonicalize().unwrap();
         let unique = format!(
@@ -3442,6 +3468,24 @@ mod file_path_tests {
             assert!(resolve_wait_path(path).is_err(), "{path}");
         }
     }
+}
+
+fn file_excerpt(content: &str, start_line: usize, line_count: usize) -> String {
+    let mut lines = content.split_inclusive('\n');
+    let starts_at: usize = lines.by_ref().take(start_line - 1).map(str::len).sum();
+    let selected = &content[starts_at..];
+    let mut len = 0;
+    for line in lines.take(line_count) {
+        len += line.len();
+        if len > MAX_TOOL_OUTPUT {
+            let mut cut = MAX_TOOL_OUTPUT;
+            while !selected.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            return format!("{}\n[truncated at {} KB]", &selected[..cut], MAX_TOOL_OUTPUT / 1024);
+        }
+    }
+    selected[..len].to_string()
 }
 
 fn read_capped<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
@@ -3802,8 +3846,6 @@ if ($exact.Count -eq 1) {{
             if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
                 return Err("Only text files smaller than 512 KB can be read.".into());
             }
-            let mut content = fs::read_to_string(file)
-                .map_err(|e| format!("Could not read this UTF-8 text file: {e}"))?;
             let positive_line_arg = |key: &str, default| match args.get(key) {
                 None => Ok(default),
                 Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
@@ -3812,18 +3854,9 @@ if ($exact.Count -eq 1) {{
             };
             let start_line = positive_line_arg("start_line", 1)?;
             let line_count = positive_line_arg("line_count", usize::MAX)?;
-            if start_line != 1 || line_count != usize::MAX {
-                content = content.split_inclusive('\n').skip(start_line - 1).take(line_count).collect();
-            }
-            if content.len() > MAX_TOOL_OUTPUT {
-                let mut cut = MAX_TOOL_OUTPUT;
-                while !content.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                content.truncate(cut);
-                content.push_str(&format!("\n[truncated at {} KB]", MAX_TOOL_OUTPUT / 1024));
-            }
-            Ok(content)
+            let content = fs::read_to_string(file)
+                .map_err(|e| format!("Could not read this UTF-8 text file: {e}"))?;
+            Ok(file_excerpt(&content, start_line, line_count))
         }
         "write_file" => {
             let path = args
@@ -3910,7 +3943,7 @@ if ($exact.Count -eq 1) {{
                 "process_exited" => watch_tool::Condition::ProcessExited(target.trim().to_string()),
                 other => return Err(format!("Unknown condition \"{other}\". Use file_exists, file_contains or process_exited.")),
             };
-            if watch_tool::wait(&condition, seconds)? {
+            if watch_tool::wait(&condition, seconds, || state.require_running_turn())? {
                 Ok(format!("Condition met: {kind} {target}."))
             } else {
                 Ok(format!("Not yet after {seconds} seconds. Call wait_for_condition again to keep waiting, or stop."))
@@ -4389,7 +4422,7 @@ fn take_relay_log() -> Vec<String> {
     std::mem::take(&mut *RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn parse_text_tool_call(content: &str, known: &[Value]) -> Option<(String, String)> {
+fn parse_text_tool_call(content: &str, known: &[&Value]) -> Option<(String, String)> {
     let body = content.trim().strip_prefix("<tool_call>")?.strip_suffix("</tool_call>")?.trim();
     let (name, mut rest) = body.strip_prefix("<function=")?.strip_suffix("</function>")?.split_once('>')?;
     let tool = known.iter().find(|t| t.pointer("/function/name").and_then(Value::as_str) == Some(name))?;
@@ -4409,7 +4442,7 @@ fn parse_text_tool_call(content: &str, known: &[Value]) -> Option<(String, Strin
     Some((name.to_string(), Value::Object(args).to_string()))
 }
 
-fn recover_tool_call(mut message: Value, content: String, calls: Vec<AgentToolCall>, known: &[Value]) -> (Value, String, Vec<AgentToolCall>) {
+fn recover_tool_call(mut message: Value, content: String, calls: Vec<AgentToolCall>, known: &[&Value]) -> (Value, String, Vec<AgentToolCall>) {
     if calls.is_empty() {
         if let Some((name, args)) = parse_text_tool_call(&content, known) {
             let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
@@ -4427,8 +4460,22 @@ fn recover_tool_call(mut message: Value, content: String, calls: Vec<AgentToolCa
 #[cfg(test)]
 mod text_tool_call_tests {
     #[test]
+    fn offered_tools_respect_exclusions_with_either_catalog() {
+        for compact in [false, true] {
+            assert!(super::offered_tool_definitions(&["*".into()], compact).is_empty());
+            let tools = super::offered_tool_definitions(&["read_file".into()], compact);
+            let names: Vec<_> = tools.iter()
+                .filter_map(|tool| tool.pointer("/function/name").and_then(serde_json::Value::as_str))
+                .collect();
+            assert!(!names.contains(&"read_file"));
+            assert!(names.contains(&"list_files"));
+        }
+    }
+
+    #[test]
     fn only_a_whole_reply_counts() {
-        let known = vec![serde_json::json!({"function": {"name": "computer"}})];
+        let tool = serde_json::json!({"function": {"name": "computer"}});
+        let known = [&tool];
         let call = "<tool_call> <function=computer> <parameter=actions> [{\"kind\": \"Screenshot\"}] </parameter> </function> </tool_call>";
         assert!(super::parse_text_tool_call(call, &known).is_some());
         assert!(super::parse_text_tool_call(&format!("Example: {call}"), &known).is_none());

@@ -24,16 +24,22 @@ pub fn is_met(condition: &Condition) -> Result<bool, String> {
 }
 
 /// Polls until the condition is met or the timeout passes (capped at 60 seconds).
-pub fn wait(condition: &Condition, timeout_secs: u64) -> Result<bool, String> {
+pub fn wait(
+    condition: &Condition,
+    timeout_secs: u64,
+    keep_going: impl Fn() -> Result<(), String>,
+) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.min(MAX_WAIT_SECS));
     loop {
+        keep_going()?;
         if is_met(condition)? {
             return Ok(true);
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Ok(false);
         }
-        sleep(Duration::from_millis(500));
+        sleep(remaining.min(Duration::from_millis(500)));
     }
 }
 
@@ -97,6 +103,13 @@ mod tests {
     }
 
     #[test]
+    fn wait_stops_when_cancelled() {
+        let path = temp_file("cancel");
+        let condition = Condition::FileExists(path);
+        assert_eq!(wait(&condition, 60, || Err("Stopped".into())), Err("Stopped".into()));
+    }
+
+    #[test]
     fn file_exists_follows_the_file() {
         let path = temp_file("exists");
         assert!(!is_met(&Condition::FileExists(path.clone())).unwrap());
@@ -127,7 +140,7 @@ mod tests {
     fn wait_times_out_and_reports_false() {
         let path = temp_file("never");
         let started = Instant::now();
-        assert!(!wait(&Condition::FileExists(path), 1).unwrap());
+        assert!(!wait(&Condition::FileExists(path), 1, || Ok(())).unwrap());
         assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
