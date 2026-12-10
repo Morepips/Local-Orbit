@@ -22,6 +22,10 @@ if ($Preflight) { return }
 
 $release = gh release view $tag --repo $repository --json assets,isDraft | ConvertFrom-Json
 $assetNames = @($release.assets | Where-Object state -eq 'uploaded' | ForEach-Object name)
+$installers = @($assetNames | Where-Object { $_ -match '\.(msi|exe)$' })
+if ($installers.Count -ne 1 -or $installers[0] -notmatch '\.msi$') {
+    throw 'Publish exactly one Windows installer, in MSI format.'
+}
 $directory = Join-Path $env:RUNNER_TEMP "orbit-release-$tag"
 gh release download $tag --repo $repository --pattern 'latest.json' --dir $directory --clobber
 $manifest = Get-Content (Join-Path $directory latest.json) -Raw | ConvertFrom-Json

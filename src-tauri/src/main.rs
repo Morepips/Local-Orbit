@@ -1,9 +1,11 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod tools;
 mod public_page;
 mod shell_tool;
 mod harness_core;
+#[cfg(windows)]
+mod rea;
 mod harness_tools;
 mod window_tools; mod multi_edit; mod watch_tool;
 
@@ -704,10 +706,9 @@ async fn send_chat_inner(
         .await
         .map_err(|e| local_ai_error(&e))?;
     if !response.status().is_success() {
-        return Err(format!(
-            "Model service returned HTTP {}.",
-            response.status()
-        ));
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        return Err(model_http_error(status, &detail));
     }
     let result = response
         .json::<ChatResponse>()
@@ -1769,29 +1770,31 @@ fn set_window_text(
             }
         }
         {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_BACK, VK_MENU, VK_RETURN, VK_SPACE};
+            use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_BACK, VK_RETURN, VK_SPACE};
+            let Some(handle) = window.CurrentNativeWindowHandle().ok().filter(|handle| !handle.0.is_null()) else {
+                return Ok(format!("{wrote} No Send button appeared. Press Enter in the target window to send."));
+            };
+            if IsIconic(handle).as_bool() { let _ = ShowWindow(handle, SW_RESTORE); }
+            if GetForegroundWindow() != handle { let _ = SetForegroundWindow(handle); }
+            if GetForegroundWindow() == handle { let _ = field.SetFocus(); }
+            let input_ready = || GetForegroundWindow() == handle
+                && field.CurrentHasKeyboardFocus().unwrap_or_default().as_bool();
+            if !input_ready() {
+                return Ok(format!("{wrote} No Send button appeared and Windows could not focus the target editor. Press Enter in the target window to send."));
+            }
             let tap = |key: u8| {
                 keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(30));
                 keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(60));
             };
-            tap(VK_MENU.0 as u8);
-            let _ = window.SetFocus();
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            let _ = field.SetFocus();
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let in_front = automation
-                .ElementFromHandle(GetForegroundWindow())
-                .and_then(|w| w.CurrentName())
-                .map(|n| n.to_string() == title)
-                .unwrap_or(false);
-            if !in_front {
-                return Ok(format!("{wrote} No Send button appeared and Windows would not bring the window forward, so nothing was sent. Ask the user to press Enter."));
-            }
             tap(VK_SPACE.0 as u8);
             tap(VK_BACK.0 as u8);
             std::thread::sleep(std::time::Duration::from_millis(500));
+            require_computer_control(state)?;
+            if !input_ready() {
+                return Ok(format!("{wrote} The target editor lost focus. Press Enter there to send."));
+            }
             tap(VK_RETURN.0 as u8);
             std::thread::sleep(std::time::Duration::from_millis(900));
             let left = pattern.CurrentValue().map(|v| v.to_string()).unwrap_or_default();
@@ -1810,7 +1813,19 @@ fn set_window_text(_title_filter: &str, _control_name: &str, _text: &str, _submi
 }
 
 #[cfg(windows)]
-fn window_page_text(title_filter: &str) -> Result<(String, String), String> {
+fn window_page_text(title_filter: &str) -> Result<(String, String, isize), String> {
+    match window_page_text_uia(title_filter) {
+        Err(e) if e.starts_with("This window has no readable page text") || e.starts_with("This window does not expose its page text") => {
+            let text = read_window_text(title_filter, 0, true)?;
+            let key = title_filter.trim().to_lowercase().bytes().fold(7isize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as isize));
+            Ok((title_filter.trim().to_string(), text, key))
+        }
+        other => other,
+    }
+}
+
+#[cfg(windows)]
+fn window_page_text_uia(title_filter: &str) -> Result<(String, String, isize), String> {
     use windows::Win32::UI::Accessibility::{IUIAutomationTextPattern, UIA_TextPatternId};
     let wanted = title_filter.trim().to_lowercase();
     if wanted.is_empty() {
@@ -1827,6 +1842,7 @@ fn window_page_text(title_filter: &str) -> Result<(String, String), String> {
             .FindAll(TreeScope_Children, &condition)
             .map_err(|e| format!("Could not list desktop windows: {e}"))?;
         let mut best = None;
+        let mut ambiguous = false;
         for index in 0..windows.Length().unwrap_or(0).min(80) {
             let Ok(window) = windows.GetElement(index) else {
                 continue;
@@ -1846,11 +1862,20 @@ fn window_page_text(title_filter: &str) -> Result<(String, String), String> {
             let score = if lower == wanted { 2 } else if lower.starts_with(&wanted) { 1 } else { 0 };
             if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
                 best = Some((score, window, title));
+                ambiguous = false;
+            } else if best.as_ref().is_some_and(|(best_score, _, _)| score == *best_score) {
+                ambiguous = true;
             }
         }
         let Some((_, window, title)) = best else {
             return Err("No open window has a title containing that text.".into());
         };
+        if ambiguous {
+            return Err("More than one window matches this relay title. Choose one with a unique title.".into());
+        }
+        let handle = window.CurrentNativeWindowHandle().ok()
+            .filter(|handle| !handle.0.is_null())
+            .ok_or_else(|| "The relay window has no usable Windows handle.".to_string())?;
         let items = window
             .FindAll(TreeScope_Descendants, &condition)
             .map_err(|e| format!("Could not read that window: {e}"))?;
@@ -1872,7 +1897,7 @@ fn window_page_text(title_filter: &str) -> Result<(String, String), String> {
                 .GetText(-1)
                 .map_err(|e| format!("Could not read the page text: {e}"))?
                 .to_string();
-            return Ok((title, text));
+            return Ok((title, text, handle.0 as isize));
         }
         Err("This window has no readable page text. Use read_window instead.".into())
     })
@@ -1907,22 +1932,7 @@ fn relay_blocks(text: &str) -> Vec<String> {
     blocks
 }
 
-/// Words that make a relayed block ask the user instead of running.
-fn relay_blocked_word(block: &str) -> Option<String> {
-    const BLOCKED: &[&str] = &[
-        "remove-item", "rm", "rmdir", "rd", "del", "erase", "format-volume", "clear-disk", "diskpart",
-        "reg", "regedit", "set-itemproperty", "new-itemproperty", "remove-itemproperty",
-        "stop-computer", "restart-computer", "shutdown", "invoke-expression", "iex", "-encodedcommand",
-        "invoke-webrequest", "iwr", "curl", "wget", "start-bitstransfer", "msiexec", "winget", "choco",
-        "install-module", "install-package", "stop-process", "taskkill", "run-local-orbit",
-        "set-executionpolicy", "schtasks",
-    ];
-    block
-        .to_lowercase()
-        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-        .find(|word| BLOCKED.contains(word))
-        .map(str::to_string)
-}
+
 
 #[cfg(windows)]
 fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load(std::sync::atomic::Ordering::SeqCst) { return None; }
@@ -1940,111 +1950,185 @@ fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load
         .replace("TITLE", &title_filter.replace('\'', ""))
         .replace("OUTFILE", &out.to_string_lossy());
     let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).creation_flags(0x0800_0000).status();
-    let text = std::fs::read_to_string(&out).ok()?;
+    let text = std::fs::read_to_string(&out);
+    let _ = std::fs::remove_file(&out);
+    let text = text.ok()?;
     let block = text.lines().filter(|l| !matches!(l.trim(), "ORBIT-RUN" | "ORBIT-END" | "ORBIT_RUN" | "ORBIT_END")).collect::<Vec<_>>().join("\n").trim().to_string();
     if block.is_empty() { None } else { Some(block) }
 }
 
-#[cfg(windows)]
-fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, state: &AgentState) -> Result<String, String> {
-    let mut rounds = 0u32;
-    let mut quiet = 0u32;
-    let mut last = String::new();
-    loop {
-        state.require_running_turn()?;
-        let out = relay_round_once(title_filter, control_name, wait_secs, state)?;
-        if out.starts_with("USAGE LIMIT") || out.contains("ORBIT_DONE") {
-            return Ok(out);
-        }
-        if out.starts_with("No new") {
-            quiet += 1;
-            if quiet >= 10 {
-                return Ok(format!("Relay finished after {rounds} rounds with nothing new for a while. Stop now and report in one sentence. Last result: {last}"));
-            }
-        } else {
-            quiet = 0;
-            rounds += 1;
-            last = out;
-            if rounds >= 40 {
-                return Ok(format!("Relay stopped at {rounds} rounds. Stop now and report in one sentence. Last result: {last}"));
-            }
-        }
-    }
+/// Only inspect the current reply after stripping its trailing UI controls.
+fn relay_asks_user(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let end = lines.iter().rposition(|line| *line == "Retry").unwrap_or(lines.len());
+    let start = lines[..end].iter().rposition(|line| *line == "Retry").map_or(0, |i| i + 1);
+    let controls = ["upgrade", "dismiss", "copy", "read aloud", "good response", "bad response", "copy to clipboard", "just now"];
+    lines[start..end].iter().rev().map(|line| line.to_ascii_lowercase())
+        .filter(|line| !line.is_empty() && !controls.contains(&line.as_str()) && !line.chars().all(|c| c == '\u{fffc}'))
+        .take(6)
+        .any(|line| line.ends_with('?') || ["do you want", "would you like", "reply with", "let me know", "wait for"]
+            .iter().any(|prefix| line.starts_with(prefix)))
+}
+
+fn relay_window_busy(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    lines.iter().rev().take(12).any(|line| {
+        matches!(*line, "Stop response" | "[Button] Stop response" | "Stop generating" | "[Button] Stop generating")
+            || line.strip_suffix(" is responding").is_some_and(|label| {
+                !label.is_empty() && label.len() <= 32
+                    && label.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+            })
+    })
+}
+
+fn relay_usage_limit(text: &str) -> Option<&str> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    lines.into_iter().rev().take(24).find(|line| {
+        let lower = line.to_ascii_lowercase().replace('’', "'");
+        let pct: String = lower.trim_start_matches("over ").chars().take_while(|c| c.is_ascii_digit()).collect();
+        (lower.contains("% of your") && lower.contains("limit") && lower.contains("resets")
+            && pct.parse::<u32>().is_ok_and(|n| n >= 90))
+            || ["you've hit your session limit", "you have reached your usage limit", "you're out of extra usage", "usage limit reached"]
+                .iter().any(|prefix| lower.starts_with(prefix))
+    })
+}
+
+fn last_chars(text: &str, max: usize) -> String {
+    let skip = text.chars().count().saturating_sub(max);
+    text.chars().skip(skip).collect()
+}
+
+/// True when a round's reply means the relay must stop looping.
+#[cfg(test)]
+fn relay_finished(out: &str) -> bool {
+    ["USAGE LIMIT", "The other window said ORBIT-DONE", "The user said No"]
+        .iter()
+        .any(|start| out.starts_with(start))
 }
 
 #[cfg(windows)]
-fn relay_round_once(title_filter: &str, control_name: &str, wait_secs: u64, state: &AgentState) -> Result<String, String> {
-    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    state.require_running_turn()?;
+fn copy_code_blocks(title_filter: &str) -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    if !CLIP_OK.load(std::sync::atomic::Ordering::SeqCst) { return Vec::new(); }
+    let out = std::env::temp_dir().join("orbit-copy-all.txt");
+    let _ = std::fs::write(&out, "");
+    let script = r#"Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; $old=Get-Clipboard -Raw; $w=[Windows.Automation.AutomationElement]::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '*TITLE*' } | Select-Object -First 1; if(-not $w){exit}; $all=@($w.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition)); $anchor=$all | Where-Object { $_.Current.Name -match '^Orbit relay result: \[1 of' } | Select-Object -Last 1; $b=@($all | Where-Object { $_.Current.Name -eq 'Copy to clipboard' }); if($anchor){ $top=$anchor.Current.BoundingRectangle.Top; $b=@($b | Where-Object { $_.Current.BoundingRectangle.Top -gt $top }) } else { $b=@($b | Select-Object -Last 6) }; $r=@(); foreach($x in $b){ $x.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 400; $r += (Get-Clipboard -Raw) }; if($old){ Set-Clipboard -Value $old }; [IO.File]::WriteAllText('OUTFILE',[string]::Join([string][char]10+'<<<ORBIT_SPLIT>>>'+[char]10,$r))"#
+        .replace("TITLE", &title_filter.replace('\'', ""))
+        .replace("OUTFILE", &out.to_string_lossy());
+    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).creation_flags(0x0800_0000).status();
+    let text = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_file(&out);
+    text.split("<<<ORBIT_SPLIT>>>")
+        .map(|part| part.lines().filter(|l| !matches!(l.trim(), "ORBIT-RUN" | "ORBIT-END" | "ORBIT_RUN" | "ORBIT_END")).collect::<Vec<_>>().join("\n").trim().to_string())
+        .filter(|b| !b.is_empty())
+        .collect()
+}
+
+#[cfg(windows)]
+fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool, state: &AgentState) -> Result<String, String> {
+    use std::collections::{HashMap, VecDeque};
+    type RelayCommands = (HashMap<isize, String>, VecDeque<(isize, String)>);
+    static COMMANDS: OnceLock<std::sync::Mutex<RelayCommands>> = OnceLock::new();
+    let commands = COMMANDS.get_or_init(|| std::sync::Mutex::new((HashMap::new(), VecDeque::new())));
     let deadline = Instant::now() + Duration::from_secs(wait_secs.clamp(5, 240));
-    let block = loop {
-        require_computer_control(state)?; let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); CLIP_OK.store(full || *CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your clipboard to read code blocks? Your text clipboard is restored afterwards.")), std::sync::atomic::Ordering::SeqCst);
-        if !CLIP_OK.load(std::sync::atomic::Ordering::SeqCst) { return Ok("The user said No to clipboard access, so the relay cannot read code blocks. Stop now and tell the user in one sentence.".into()); } let (_, text) = window_page_text(title_filter)?;
-        if let Some(banner) = text.lines().map(str::trim).find(|l| {
-            let pct: String = l.trim_start_matches("Over ").chars().take_while(|c| c.is_ascii_digit()).collect();
-            l.contains("% of your") && l.contains("limit") && l.contains("Resets") && pct.parse::<u32>().map_or(false, |n| n >= 90)
-        }) {
-            let note = save_handoff(title_filter, control_name, state)?; return Ok(note + &format!("USAGE LIMIT: the other window says \"{banner}\". Stop the relay now and run nothing else. In one sentence tell the user the limit and the reset time, and say a handoff summary is needed."));
+    let (key, target, queue) = loop {
+        state.require_running_turn()?;
+        require_computer_control(state)?;
+        let (title, text, key) = window_page_text(title_filter)?;
+        if let Some(banner) = relay_usage_limit(&text) {
+            return Ok(format!("USAGE LIMIT: the other window reports \"{banner}\". Stop the relay and report the limit and reset time."));
         }
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        let last_end = lines.iter().rposition(|line| *line == "ORBIT-END");
-        let last_done = lines.iter().rposition(|line| *line == "ORBIT-DONE");
-        if let Some(done) = last_done {
-            if last_end.is_none_or(|end| done > end) {
-                return Ok("The other window said ORBIT-DONE. The relay is finished; stop here.".into());
+        if !relay_window_busy(&text) {
+            if text.lines().rev().take(12).any(|line| line.trim() == "ORBIT-DONE") {
+                return Ok("The other window said ORBIT-DONE. The relay is finished.".into());
+            }
+            if relay_asks_user(&text) {
+                return Ok(format!("The other window is asking the user something. Nothing ran.\n{}", last_chars(&text, 1200)));
+            }
+            // Only the newest reply counts: everything after the last relay result.
+            let fresh = text.rfind("Orbit relay result: [1 of").map_or(text.as_str(), |i| &text[i..]);
+            let mut blocks = relay_blocks(fresh);
+            if blocks.is_empty() {
+                CLIP_OK.store(relay_full_access(state) || *CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your text clipboard to read code blocks?")), std::sync::atomic::Ordering::SeqCst);
+                blocks = copy_code_blocks(&title);
+            }
+            let mut store = commands.lock().unwrap_or_else(|e| e.into_inner());
+            let pending: Vec<String> = blocks
+                .into_iter()
+                .filter(|b| !store.1.iter().any(|(window, previous)| *window == key && previous == b))
+                .take(8)
+                .collect();
+            if pending.is_empty() {
+                if run { return Ok("Every command in that message was already handled. Nothing ran.".into()); }
+            } else {
+                let joined = pending.join("\n<<<ORBIT_SPLIT>>>\n");
+                if !run {
+                    store.0.insert(key, joined);
+                    let list = pending.iter().enumerate().map(|(i, b)| format!("[{} of {}]\n{b}", i + 1, pending.len())).collect::<Vec<_>>().join("\n\n");
+                    return Ok(format!("NOT RUN YET. End of that window:\n{}\n\nCommands in order:\n{list}", last_chars(&text, 1200)));
+                } else if store.0.remove(&key).as_deref() == Some(joined.as_str()) {
+                    break (key, title, pending);
+                } else {
+                    return Ok("The commands changed or were not previewed. Nothing ran. Preview the current commands before asking to run them.".into());
+                }
             }
         }
-            let key = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut ran: Vec<String> = std::fs::read_to_string(std::env::temp_dir().join("orbit-ran.txt")).unwrap_or_default().split('\u{1}').map(key).collect();
-            ran.extend(std::fs::read_to_string(std::env::temp_dir().join("orbit-last.txt")).ok().map(|s| key(&s)));
-            ran.extend(LAST.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(key));
-            let unseen = |b: &String| !ran.contains(&key(b));
-            if let Some(newest) = relay_blocks(&text).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)) {
-                std::thread::sleep(Duration::from_secs(8)); state.require_running_turn()?; let (_, again) = window_page_text(title_filter)?; if relay_blocks(&again).pop().filter(unseen).or_else(|| copy_last_code_block(title_filter).filter(unseen)).as_ref() == Some(&newest) { break newest; }
-            }
         if Instant::now() >= deadline {
-            return Ok("No new command appeared in that window. The other side may still be writing; call relay_round again, or stop if this keeps happening.".into());
+            return Ok("No new command appeared. Nothing ran. Stop if the other window is still busy or has reached its usage limit.".into());
         }
         std::thread::sleep(Duration::from_millis(1500));
     };
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone()); let _ = std::fs::write(std::env::temp_dir().join("orbit-last.txt"), &block); RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay read: {}", block.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())); if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("orbit-ran.txt")) { let _ = std::io::Write::write_all(&mut f, format!("{block}\u{1}").as_bytes()); }
 
-    let full = state.access_mode.lock().map(|m| *m == AccessMode::Full).unwrap_or(false); state.require_running_turn()?; let message = if let Some(word) = if full { None } else { if relay_read_only(&block) || relay_user_allows(&block) { None } else { Some("a command the user did not allow, or one too long to show".to_string()) } } {
-        format!("Orbit relay result: refused to run the block because it uses {word}. Nothing ran. Ask the user to run it, or send a safer command.")
-    } else {
-        let output = match shell_tool::run(&block, 90, false) {
-            Ok(text) => text,
-            Err(text) => text,
+    let total = queue.len();
+    let mut report: Vec<String> = Vec::new();
+    for (i, block) in queue.iter().enumerate() {
+        state.require_running_turn()?;
+        if !relay_read_only(block) && !relay_user_allows(block) {
+            report.push(format!("[{} of {total}] The user said No to this command, or it was too long to approve. Stopped. {} later command(s) did not run.", i + 1, total - i - 1));
+            break;
+        }
+        state.require_running_turn()?;
+        let (current, current_text, handle) = window_page_text(&target)?;
+        if handle != key || current != target || relay_usage_limit(&current_text).is_some() || relay_asks_user(&current_text) {
+            report.push(format!("[{} of {total}] The relay window changed. Stopped. {} command(s) did not run.", i + 1, total - i));
+            break;
+        }
+        RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay ran a {} character command", block.chars().count()));
+        let (output, ok) = match shell_tool::run(block, 240, false) {
+            Ok(text) => (text, true),
+            Err(text) => (text, false),
         };
-        let lines: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
-        let keep = lines.len().saturating_sub(120);
-        let mut tail = lines[keep..]
-            .iter()
-            .map(|line| line.chars().take(400).collect::<String>())
-            .collect::<Vec<_>>()
-            .join(" | ");
-        if tail.chars().count() > 6000 {
-            tail = tail.chars().take(6000).collect();
+        {
+            let mut store = commands.lock().unwrap_or_else(|e| e.into_inner());
+            store.1.push_back((key, block.clone()));
+            while store.1.len() > 200 { store.1.pop_front(); }
         }
-        format!("Orbit relay result: {tail}")
+        let failed = !ok || output.lines().rev().find(|l| l.trim_start().starts_with("Exit code:")).is_some_and(|l| l.trim() != "Exit code: 0");
+        let kept: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
+        let skip = kept.len().saturating_sub(40);
+        let tail = kept[skip..].iter().map(|line| line.chars().take(300).collect::<String>()).collect::<Vec<_>>().join(" | ");
+        report.push(format!("[{} of {total}] {}", i + 1, last_chars(&tail, 1200)));
+        if failed && i + 1 < total {
+            report.push(format!("Stopped after a failure. {} later command(s) did not run.", total - i - 1));
+            break;
+        }
     }
-    .replace("ORBIT-", "ORBIT_");
+    let message = format!("Orbit relay result: {}", report.join(" || ")).replace("ORBIT-", "ORBIT_");
 
-    let sent = match set_window_text(title_filter, control_name, &message, true, state) {
-        Ok(done) => done,
-        Err(first) if !control_name.trim().is_empty() => {
-            set_window_text(title_filter, "", &message, true, state).map_err(|second| format!("{first} / {second}"))?
-        }
-        Err(first) => return Err(first),
-    };
+    state.require_running_turn()?;
+    let (current, _, handle) = window_page_text(&target)?;
+    if handle != key || current != target {
+        return Err("The relay window changed. The command result was not sent.".into());
+    }
+    let sent = set_window_text(&target, control_name, &message, true, state)?;
     Ok(format!(
-        "Ran a {} character block. {sent}\nRound finished. If the user asked for one round, STOP NOW and report this result in one sentence. Only call relay_round again if the user asked for more rounds.",
-        block.chars().count()
+        "Ran {} of {total} command(s) in order. {sent}\nRound finished. Unless the user asked for one round only, call relay_round again to read the reply.",
+        report.len()
     ))
 }
 
 #[cfg(not(windows))]
-fn relay_round(_title_filter: &str, _control_name: &str, _wait_secs: u64, _state: &AgentState) -> Result<String, String> {
+fn relay_round(_title_filter: &str, _control_name: &str, _wait_secs: u64, _run: bool, _state: &AgentState) -> Result<String, String> {
     Err("The relay needs Windows.".into())
 }
 
@@ -2151,6 +2235,17 @@ fn read_window_text(_title_filter: &str, _offset: usize, _from_end: bool) -> Res
     Err("Reading a window needs Windows.".into())
 }
 
+/// Return no bounds on accessor failure, and an empty string for zero-area controls.
+#[cfg(windows)]
+fn visible_control_bounds(element: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Option<String> {
+    let rect = unsafe { element.CurrentBoundingRectangle().ok()? };
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return Some(String::new());
+    }
+    Some(format!("{},{} {}x{}", rect.left, rect.top,
+        rect.right.saturating_sub(rect.left), rect.bottom.saturating_sub(rect.top)))
+}
+
 #[cfg(windows)]
 fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
     with_ui_automation(|automation| unsafe {
@@ -2181,7 +2276,8 @@ fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
                 output.push_str("The requested window is not in the foreground. Keyboard input would go elsewhere.\n");
             }
         }
-        let mut name_indexes: HashMap<(String, String, String), usize> = HashMap::new();
+        let mut seen_controls = std::collections::HashSet::new();
+        let mut name_indexes: HashMap<(i32, String, String), usize> = HashMap::new();
         let mut visible_text = std::collections::HashSet::new();
         let mut count = 0;
         for window_index in 0..windows.Length().unwrap_or(0).min(40) {
@@ -2240,29 +2336,22 @@ fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
                 {
                     continue;
                 }
-                if let Ok(r) = element.CurrentBoundingRectangle() {
-                    if r.right <= r.left || r.bottom <= r.top {
+                let bounds = visible_control_bounds(&element);
+                if bounds.as_deref() == Some("") {
+                    continue;
+                }
+                if let Some(bounds) = &bounds {
+                    let identity = (window_index, name.to_ascii_lowercase(), role.to_string(), bounds.clone());
+                    if !seen_controls.insert(identity) {
                         continue;
                     }
                 }
-                let key = (title.clone(), name.clone(), role.to_string());
+                let key = (window_index, name.to_ascii_lowercase(), role.to_string());
                 let match_index = *name_indexes
                     .entry(key)
                     .and_modify(|index| *index += 1)
                     .or_insert(0);
-                let bounds = element
-                    .CurrentBoundingRectangle()
-                    .ok()
-                    .map(|r| {
-                        format!(
-                            " at {},{} {}x{}",
-                            r.left,
-                            r.top,
-                            r.right.saturating_sub(r.left),
-                            r.bottom.saturating_sub(r.top)
-                        )
-                    })
-                    .unwrap_or_default();
+                let bounds = bounds.map(|bounds| format!(" at {bounds}")).unwrap_or_default();
                 output.push_str(&format!(
                     "  - {role} [match_index={match_index}]{bounds}: {}\n",
                     name.chars().take(180).collect::<String>()
@@ -2304,6 +2393,7 @@ fn click_accessible_element(
         let windows = root
             .FindAll(TreeScope_Children, &condition)
             .map_err(|e| format!("Could not list desktop windows: {e}"))?;
+        let mut seen_controls = std::collections::HashSet::new();
         let mut matches = Vec::new();
         for window_index in 0..windows.Length().unwrap_or(0).min(40) {
             let Ok(window) = windows.GetElement(window_index) else {
@@ -2348,19 +2438,17 @@ fn click_accessible_element(
                     {
                         continue;
                     }
-                    let bounds = element
-                        .CurrentBoundingRectangle()
-                        .ok()
-                        .map(|r| {
-                            format!(
-                                "{},{} {}x{}",
-                                r.left,
-                                r.top,
-                                r.right.saturating_sub(r.left),
-                                r.bottom.saturating_sub(r.top)
-                            )
-                        })
-                        .unwrap_or_else(|| "unknown bounds".into());
+                    let bounds = visible_control_bounds(&element);
+                    if bounds.as_deref() == Some("") {
+                        continue;
+                    }
+                    if let Some(bounds) = &bounds {
+                        let identity = (window_index, role.clone(), bounds.clone());
+                        if !seen_controls.insert(identity) {
+                            continue;
+                        }
+                    }
+                    let bounds = bounds.unwrap_or_else(|| "unknown bounds".into());
                     matches.push((element, title.clone(), role, bounds, window.CurrentNativeWindowHandle().ok()));
                 }
             }
@@ -2683,45 +2771,117 @@ fn search_public_web(query: &str, state: &AgentState) -> Result<String, String> 
     cached_search(query, state, std::env::var_os("ORBIT_SEARXNG_URL").as_deref())
 }
 
-fn search_with_local_endpoint(
-    query: &str,
-    state: &AgentState,
-    local_search: Option<&std::ffi::OsStr>,
-) -> Result<String, String> {
-    let query = query.trim();
-    if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
-        return Err("Provide a public search query of 1–200 characters.".into());
-    }
-    let provider = if local_search.is_some() { "SearXNG" } else { "DuckDuckGo" };
-    let mut url = match local_search {
-        Some(raw) => {
-            let raw = raw.to_str().ok_or("Invalid ORBIT_SEARXNG_URL.")?;
-            let mut endpoint = local_endpoint(raw)
-                .map_err(|_| "ORBIT_SEARXNG_URL must be a local HTTP URL.")?;
-            let path = format!("{}/search", endpoint.path().trim_end_matches('/'));
-            endpoint.set_path(&path);
-            endpoint.query_pairs_mut().append_pair("format", "json");
-            endpoint
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchProvider<'a> {
+    DuckDuckGo,
+    Mwmbl,
+    SearXng(&'a std::ffi::OsStr),
+}
+
+impl SearchProvider<'_> {
+    fn name(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Mwmbl => "Mwmbl",
+            Self::SearXng(_) => "SearXNG",
         }
-        None => Url::parse("https://html.duckduckgo.com/html/")
-            .map_err(|e| format!("Invalid web search endpoint: {e}"))?,
-    };
-    url.query_pairs_mut().append_pair("q", query);
+    }
+
+    fn cooldown(self) -> Option<&'static std::sync::Mutex<Option<Instant>>> {
+        static DUCKDUCKGO: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        static MWMBL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        match self {
+            Self::DuckDuckGo => Some(&DUCKDUCKGO),
+            Self::Mwmbl => Some(&MWMBL),
+            Self::SearXng(_) => None,
+        }
+    }
+
+    fn blocked(self) -> String {
+        format!("{} temporarily blocked the automated lookup.", self.name())
+    }
+
+    fn reserve(self) -> Result<(), String> {
+        if let Some(cooldown) = self.cooldown() {
+            let mut next = cooldown.lock().map_err(|_| "Search cooldown is unavailable.")?;
+            let now = Instant::now();
+            if next.is_some_and(|deadline| deadline > now) {
+                return Err(self.blocked());
+            }
+            if self == Self::Mwmbl {
+                // The anonymous Mwmbl API permits one request per second per IP address.
+                *next = Some(now + Duration::from_secs(1));
+            }
+        }
+        Ok(())
+    }
+
+    fn back_off(self, delay: Duration) {
+        if let Some(cooldown) = self.cooldown() {
+            let mut next = cooldown.lock().unwrap_or_else(|error| error.into_inner());
+            let now = Instant::now();
+            let deadline = now.checked_add(delay).unwrap_or(now + Duration::from_secs(86_400));
+            *next = Some(next.map_or(deadline, |previous| previous.max(deadline)));
+        }
+    }
+
+    fn url(self, query: &str) -> Result<Url, String> {
+        let mut url = match self {
+            Self::SearXng(raw) => {
+                let raw = raw.to_str().ok_or("Invalid ORBIT_SEARXNG_URL.")?;
+                let mut endpoint = local_endpoint(raw)
+                    .map_err(|_| "ORBIT_SEARXNG_URL must be a local HTTP URL.")?;
+                let path = format!("{}/search", endpoint.path().trim_end_matches('/'));
+                endpoint.set_path(&path);
+                endpoint.query_pairs_mut().append_pair("format", "json");
+                endpoint
+            }
+            Self::DuckDuckGo => Url::parse("https://html.duckduckgo.com/html/")
+                .expect("fixed DuckDuckGo URL"),
+            Self::Mwmbl => Url::parse("https://api.mwmbl.org/api/v2/search/")
+                .expect("fixed Mwmbl URL"),
+        };
+        url.query_pairs_mut().append_pair("q", query);
+        Ok(url)
+    }
+}
+
+fn search_retry_delay(value: Option<&reqwest::header::HeaderValue>, now: std::time::SystemTime) -> Duration {
+    let delay = value.and_then(|value| value.to_str().ok()).and_then(|value| {
+        value.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+            httpdate::parse_http_date(value).ok().map(|date| date.duration_since(now).unwrap_or_default())
+        })
+    });
+    delay.unwrap_or(Duration::from_secs(60)).max(Duration::from_secs(1))
+}
+
+fn search_with_provider(query: &str, state: &AgentState, provider: SearchProvider<'_>) -> Result<String, String> {
+    let url = provider.url(query)?;
     state.require_running_turn()?;
+    provider.reserve()?;
+    let name = provider.name();
     let body = tauri::async_runtime::block_on(async {
         let http = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
+            .user_agent("Local Orbit (https://github.com/Morepips/Local-Orbit)")
             .build()
             .map_err(|_| "Could not initialize web search.")?;
         let response = http.get(url).send().await
-            .map_err(|_| format!("Web search could not reach {provider}."))?;
-        if provider == "DuckDuckGo" && matches!(response.status(), reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::TOO_MANY_REQUESTS) {
-            return Err("DuckDuckGo temporarily blocked the automated lookup. No other search provider was contacted.".into());
+            .map_err(|_| format!("Web search could not reach {name}."))?;
+        let status = response.status();
+        if (provider == SearchProvider::DuckDuckGo
+            && matches!(status, reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::FORBIDDEN))
+            || (provider.cooldown().is_some() && status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        {
+            provider.back_off(search_retry_delay(
+                response.headers().get(reqwest::header::RETRY_AFTER), std::time::SystemTime::now(),
+            ));
+            return Err(provider.blocked());
         }
-        if !response.status().is_success() {
-            return Err(format!("{provider} returned HTTP {} during web search.", response.status()));
+        if !status.is_success() {
+            return Err(format!("{name} returned HTTP {status} during web search."));
         }
         let mut response = response;
         let mut body = Vec::new();
@@ -2735,10 +2895,15 @@ fn search_with_local_endpoint(
         Ok::<_, String>(body)
     })?;
     state.require_running_turn()?;
-    if provider == "SearXNG" {
-        parse_searxng_results(&body)
-    } else {
-        parse_search_results(&body)
+    match provider {
+        SearchProvider::SearXng(_) | SearchProvider::Mwmbl => parse_search_json(&body, name),
+        SearchProvider::DuckDuckGo => {
+            let result = parse_search_results(&body);
+            if matches!(&result, Err(error) if is_search_block(error)) {
+                provider.back_off(Duration::from_secs(60));
+            }
+            result
+        }
     }
 }
 
@@ -2784,27 +2949,44 @@ fn official_fallback(query: &str) -> Option<String> {
     Some(json!({ "provider": "Official sources (search was blocked)", "evidence": "Official page links only", "results": results }).to_string())
 }
 
+fn lookup_search(
+    query: &str,
+    preferred: SearchProvider<'_>,
+    mut lookup: impl FnMut(SearchProvider<'_>) -> Result<String, String>,
+) -> Result<String, String> {
+    match lookup(preferred) {
+        Err(error) if preferred == SearchProvider::DuckDuckGo && is_search_block(&error) => {
+            match lookup(SearchProvider::Mwmbl) {
+                Ok(results) => Ok(results),
+                Err(error) if error == "Stopped by user." => Err(error),
+                Err(error) => official_fallback(query).ok_or_else(|| {
+                    format!("DuckDuckGo temporarily blocked the automated lookup. {error}")
+                }),
+            }
+        }
+        result => result,
+    }
+}
+
 fn cached_search(query: &str, state: &AgentState, local_search: Option<&std::ffi::OsStr>) -> Result<String, String> {
-    let key = query.trim().to_lowercase();
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
+        return Err("Provide a public search query of 1–200 characters.".into());
+    }
+    state.require_running_turn()?;
+    let preferred = local_search.map(SearchProvider::SearXng).unwrap_or(SearchProvider::DuckDuckGo);
+    let key = format!("{}:{}:{}", preferred.name(), local_search.unwrap_or_default().to_string_lossy(), query.to_lowercase());
     if let Ok(entries) = SEARCH_CACHE.lock() {
-        if let Some(hit) = cache_get(&entries, &key, std::time::Instant::now()) { return Ok(hit); }
-    }
-    let mut result = search_with_local_endpoint(query, state, local_search);
-    if matches!(&result, Err(e) if is_search_block(e)) {
-        for _ in 0..4 {
-            state.require_running_turn()?;
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Some(hit) = cache_get(&entries, &key, Instant::now()) {
+            return Ok(hit);
         }
-        result = search_with_local_endpoint(query, state, local_search);
     }
-    match result {
-        Ok(body) => {
-            if let Ok(mut entries) = SEARCH_CACHE.lock() { cache_put(&mut entries, key, std::time::Instant::now(), body.clone()); }
-            Ok(body)
-        }
-        Err(e) if is_search_block(&e) => official_fallback(query).ok_or(e),
-        Err(e) => Err(e),
+    let result = lookup_search(query, preferred, |provider| search_with_provider(query, state, provider))?;
+    state.require_running_turn()?;
+    if let Ok(mut entries) = SEARCH_CACHE.lock() {
+        cache_put(&mut entries, key, Instant::now(), result.clone());
     }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -2822,19 +3004,60 @@ mod search_fallback_tests {
     }
 
     #[test]
+    fn throttled_duckduckgo_switches_once_to_mwmbl() {
+        let mut attempted = Vec::new();
+        let results = lookup_search("example", SearchProvider::DuckDuckGo, |provider| {
+            attempted.push(provider.name());
+            match provider {
+                SearchProvider::DuckDuckGo => Err(provider.blocked()),
+                SearchProvider::Mwmbl => parse_search_json(
+                    br#"{"results":[{"url":"https://example.org","title":"Example","content":"Public result"}]}"#,
+                    provider.name(),
+                ),
+                SearchProvider::SearXng(_) => unreachable!(),
+            }
+        }).unwrap();
+        assert_eq!(attempted, ["DuckDuckGo", "Mwmbl"]);
+        let json: Value = serde_json::from_str(&results).unwrap();
+        assert_eq!(json["provider"], "Mwmbl");
+        assert_eq!(json["results"][0]["link"], "https://example.org/");
+    }
+
+    #[test]
+    fn local_search_failure_never_contacts_public_providers() {
+        let local = SearchProvider::SearXng(std::ffi::OsStr::new("http://127.0.0.1:8080"));
+        let error = lookup_search("test", local, |provider| {
+            assert_eq!(provider, local);
+            Err("SearXNG returned HTTP 429 during web search.".into())
+        }).unwrap_err();
+        assert!(error.starts_with("SearXNG"));
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let seconds = reqwest::header::HeaderValue::from_static("120");
+        let date = httpdate::fmt_http_date(now + Duration::from_secs(90));
+        let date = reqwest::header::HeaderValue::from_str(&date).unwrap();
+        assert_eq!(search_retry_delay(Some(&seconds), now), Duration::from_secs(120));
+        assert_eq!(search_retry_delay(Some(&date), now), Duration::from_secs(90));
+        assert_eq!(search_retry_delay(None, now), Duration::from_secs(60));
+    }
+
+    #[test]
     fn fallback_only_for_known_topics_and_only_on_blocks() {
         let rust: Value = serde_json::from_str(&official_fallback("latest stable Rust release").unwrap()).unwrap();
         assert_eq!(rust["results"][0]["link"], "https://doc.rust-lang.org/stable/releases.html");
         assert!(official_fallback("trust issues in teams").is_none());
-        assert!(is_search_block("DuckDuckGo temporarily blocked the automated lookup. No other search provider was contacted."));
+        assert!(is_search_block(&SearchProvider::DuckDuckGo.blocked()));
         assert!(!is_search_block("SearXNG returned HTTP 500 during web search."));
     }
 }
 
-fn parse_searxng_results(body: &[u8]) -> Result<String, String> {
+fn parse_search_json(body: &[u8], provider: &str) -> Result<String, String> {
     let payload: Value = serde_json::from_slice(body)
-        .map_err(|_| "SearXNG did not return JSON search results.")?;
-    let items = payload["results"].as_array().ok_or("SearXNG did not return a results list.")?;
+        .map_err(|_| format!("{provider} did not return JSON search results."))?;
+    let items = payload["results"].as_array().ok_or_else(|| format!("{provider} did not return a results list."))?;
     let results: Vec<_> = items.iter().filter_map(|item| {
         let url = Url::parse(item["url"].as_str()?).ok()?;
         if !matches!(url.scheme(), "http" | "https") || url.host().is_none()
@@ -2850,16 +3073,16 @@ fn parse_searxng_results(body: &[u8]) -> Result<String, String> {
         Some(json!({ "title": title, "link": url.as_str(), "description": description, "published_date": published_date }))
     }).take(6).collect();
     if results.is_empty() {
-        return Err("SearXNG returned no usable search results.".into());
+        return Err(format!("{provider} returned no usable search results."));
     }
-    Ok(json!({ "provider": "SearXNG", "evidence": "Search snippets only", "results": results }).to_string())
+    Ok(json!({ "provider": provider, "evidence": "Search snippets only", "results": results }).to_string())
 }
 
 fn parse_search_results(body: &[u8]) -> Result<String, String> {
     let html = String::from_utf8_lossy(body);
     let page = dom_query::Document::from(html.as_ref());
     if !page.select("#challenge-form, .anomaly-modal").is_empty() {
-        return Err("DuckDuckGo challenged the automated lookup. No other search provider was contacted.".into());
+        return Err("DuckDuckGo challenged the automated lookup.".into());
     }
     let search_origin = Url::parse("https://html.duckduckgo.com/")
         .expect("fixed DuckDuckGo origin");
@@ -2906,14 +3129,14 @@ fn local_search_requests_json_and_keeps_source_links() {
         let body = r#"{"results":[{"title":"Season report","url":"https://example.org/report","content":"Current season data","publishedDate":"2026-12-01T00:00:00Z"},{"title":"Invalid","url":"file:///secret"}]}"#;
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
     });
-    let result = search_with_local_endpoint("wide receivers 2026", &AgentState::default(), Some(std::ffi::OsStr::new(&endpoint))).unwrap();
+    let result = search_with_provider("wide receivers 2026", &AgentState::default(), SearchProvider::SearXng(std::ffi::OsStr::new(&endpoint))).unwrap();
     server.join().unwrap();
     let result: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(result["provider"], "SearXNG");
     assert_eq!(result["results"].as_array().unwrap().len(), 1);
     assert_eq!(result["results"][0]["link"], "https://example.org/report");
     assert_eq!(result["results"][0]["published_date"], "2026-12-01T00:00:00Z");
-    assert!(search_with_local_endpoint("test", &AgentState::default(), Some(std::ffi::OsStr::new("http://example.org"))).is_err());
+    assert!(search_with_provider("test", &AgentState::default(), SearchProvider::SearXng(std::ffi::OsStr::new("http://example.org"))).is_err());
 }
 
 #[cfg(test)]
@@ -2946,7 +3169,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Orbit looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_files","description":"List the files and folders immediately inside a path. Relative paths start from the user's home directory; absolute paths can point anywhere the user account can access.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file (maximum 512 KB, output capped at 12 KB). Use start_line and line_count to read a small excerpt around a find_files match or continue a truncated read. Relative paths start from the user's home directory.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1,"description":"First line to read, counting from 1."},"line_count":{"type":"integer","minimum":1,"description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"write_file","description":"Write UTF-8 text to a file anywhere the user account can access. Missing parent folders are created automatically. Relative paths start from the user's home directory. The user reviews each write unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"edit_file","description":"Change one part of an existing text file without rewriting the rest. old_text must match exactly once. Relative paths start from the user's home directory. The user reviews each edit unless Full access is active.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"wait_for_window","description":"Wait until a window whose title contains the given text appears, up to a timeout in seconds (default 10, max 30). Use it after opening an app and before typing or clicking. Returns whether it appeared.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"timeout_secs":{"type":"integer","minimum":1,"maximum":30}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"wait_for_condition","description":"Wait until something happens, for up to 60 seconds, then report. Conditions: file_exists (target is a path), file_contains (target is a path and text is what to look for, case-insensitive, checks the last 1 MB), process_exited (target is a program name such as cargo.exe). If it says not yet, call it again to keep waiting. Use it to watch a build or download finish instead of guessing.","parameters":{"type":"object","properties":{"condition":{"type":"string","enum":["file_exists","file_contains","process_exited"]},"target":{"type":"string"},"text":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":60}},"required":["condition","target"],"additionalProperties":false}}}),
@@ -2957,7 +3180,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_window","description":"Read ALL visible text and buttons of one app window directly, in reading order, with no screenshot and no clipboard. Pass part of the window title. Long windows come in pages: use offset to continue, or from_end true to read the newest text at the bottom, such as the latest chat message. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"offset":{"type":"integer"},"from_end":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"set_window_text","description":"Write text straight into a text box of another app window, with no clicking, no keystrokes and no clipboard, and optionally press its Send button. Pass part of the window title and the text. control_name is optional; use it to pick a text box by name (read_window lists them as [Edit]). submit true presses the Send button after writing. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"text":{"type":"string"},"control_name":{"type":"string"},"submit":{"type":"boolean"}},"required":["window_title","text"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window, such as Claude. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Reads the newest command in that window (the last code block, or a block between its start and end marker lines), runs it in PowerShell exactly as written, then writes a short result into that window's message box and sends it. Call it again for the next round. Never retype the commands yourself. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"}},"required":["window_title"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Call it first without run: it returns what the other window said and every new command in order, and runs nothing. Read the whole message, then call with run=true only if those commands are meant to be run now; the result is sent back there. Never retype the commands yourself, and never run them with run_shell. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"},"run":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"move_mouse","description":"Move the mouse to preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_mouse","description":"Click at preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"]}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
@@ -2966,32 +3189,19 @@ fn tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"press_key","description":"Press one supported desktop key: enter, tab, escape, backspace, delete, space, left, right, up, down, home, or end. Confirm focus from a recent UI Automation result or screenshot; do not capture again if focus is already known. Desktop control must be enabled.","parameters":{"type":"object","properties":{"key":{"type":"string","enum":["enter","tab","escape","backspace","delete","space","left","right","up","down","home","end"]}},"required":["key"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"hotkey","description":"Press a short keyboard combination such as [\"ctrl\",\"l\"] or [\"ctrl\",\"a\"]. Confirm focus from a recent UI Automation result or screenshot; do not inspect again if focus is already known. Supported keys are ctrl, shift, alt, win, letters a-z, digits 0-9, enter, tab, escape, backspace, delete, space, arrows, home, end, and f1-f12. Desktop control must be enabled.","parameters":{"type":"object","properties":{"keys":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}},"required":["keys"],"additionalProperties":false}}}),
     ];
-    tools.extend(harness_tools::definitions()); tools.extend(window_tools::definitions()); tools.extend(multi_edit::definitions());
+    tools.extend(harness_tools::definitions());
+    #[cfg(windows)]
+    tools.push(rea::definition());
+    tools.extend(window_tools::definitions());
+    tools.extend(multi_edit::definitions());
     tools
 }
 
-fn relevant_tool_definitions(messages: &[Value]) -> Vec<Value> {
-    // Include a little recent context so injected recovery instructions do not
-    // accidentally hide the original request's desktop/music intent.
-    let request = messages.iter().rev().filter_map(|message| {
-        if message.get("role").and_then(Value::as_str) != Some("user") { return None; }
-        message.get("content").and_then(Value::as_str).map(str::to_owned)
-    }).take(4).collect::<Vec<_>>().join(" ").to_lowercase();
-    let desktop = ["gui", "desktop", "screen", "screenshot", "window", "mouse", "click", "keyboard", "browser", "website", "youtube", "spotify", "calendar", "button", "tab", "music", "song", "play", "watch", "settings", "setting", "theme", "appearance", "light mode", "dark mode", "color scheme", "launch app", "open app", "open ", "launch ", "start ", "focus ", "press key", "type into"]
-        .iter().any(|term| request.contains(term))
-        || request.contains("toggle")
-        || (request.contains("turn ") && (request.contains(" on") || request.contains(" off")));
-    let desktop = desktop || !["terminal", "powershell", "shell command"].iter().any(|term| request.contains(term));
-    let music = ["spotify", "youtube", "song", "music", "track", "play"]
-        .iter().any(|term| request.contains(term));
+fn relevant_tool_definitions(_messages: &[Value]) -> Vec<Value> {
+    // Every tool is offered; the model picks by meaning, not by keywords.
     tool_definitions().into_iter().filter(|tool| {
-        let name = tool.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-        match name {
-            "open_youtube" | "open_spotify" => music,
-            "run_terminal" => true,
-            "run_shell" => cfg!(windows),
-            "focus_app" | "list_elements" | "click_element" | "inspect_desktop" | "read_window" | "set_window_text" | "relay_round" | "click_ui_element" => desktop && cfg!(windows),
-            "capture_screen" | "move_mouse" | "click_mouse" | "scroll_mouse" | "type_text" | "press_key" | "hotkey" => desktop,
+        match tool.pointer("/function/name").and_then(Value::as_str).unwrap_or("") {
+            "run_shell" | "focus_app" | "list_elements" | "click_element" | "inspect_desktop" | "read_window" | "set_window_text" | "relay_round" | "click_ui_element" => cfg!(windows),
             _ => true,
         }
     }).collect()
@@ -3055,17 +3265,29 @@ async fn agent_chat_inner(
     }
     let chat_started = Instant::now();
     let send = |body: &Value| client().map(|client| client.post(url.clone()).timeout(Duration::from_secs(900)).json(body).send());
-    let mut response = send(&body)?.await.map_err(|e| local_ai_error(&e))?;
-    // Some servers reject "required", so fall back to the normal setting.
-    if require_tool && !response.status().is_success() {
-        body["tool_choice"] = json!("auto");
-        response = send(&body)?.await.map_err(|e| local_ai_error(&e))?;
-    }
-    if !response.status().is_success() {
+    let response = send(&body)?.await.map_err(|e| local_ai_error(&e))?;
+    let response = if response.status().is_success() {
+        response
+    } else {
         let status = response.status();
         let detail = response.text().await.unwrap_or_default();
-        return Err(format!("Agent mode needs a model/API that supports OpenAI-compatible tool calling (HTTP {status}): {}", detail.chars().take(500).collect::<String>()));
-    }
+        // Only retry a rejected tool-choice parameter. Retrying a context or
+        // memory error sends the same oversized request to the model again.
+        let lower = detail.to_ascii_lowercase();
+        if !require_tool || !matches!(status.as_u16(), 400 | 422)
+            || (!lower.contains("tool_choice") && !lower.contains("tool choice"))
+        {
+            return Err(model_http_error(status, &detail));
+        }
+        body["tool_choice"] = json!("auto");
+        let fallback = send(&body)?.await.map_err(|e| local_ai_error(&e))?;
+        if !fallback.status().is_success() {
+            let status = fallback.status();
+            let detail = fallback.text().await.unwrap_or_default();
+            return Err(model_http_error(status, &detail));
+        }
+        fallback
+    };
     let result = response
         .json::<AgentChatResponse>()
         .await
@@ -3121,65 +3343,48 @@ fn agent_home_directory() -> Result<String, String> {
 
 fn resolve_wait_path(value: &str) -> Result<PathBuf, String> {
     let candidate = Path::new(value.trim());
-    if value.trim().is_empty() {
+    if candidate.as_os_str().is_empty() {
         return Err("Provide a file or folder path.".into());
     }
-    if !candidate.is_absolute()
-        && candidate
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_)))
-    {
+    if candidate.is_absolute() {
+        return Ok(candidate.to_path_buf());
+    }
+
+    let relative = candidate.strip_prefix("~").unwrap_or(candidate);
+    // Reparse after stripping the tilde because its suffix can start with a drive prefix.
+    if relative.has_root() || matches!(relative.components().next(), Some(Component::Prefix(_))) {
         return Err("Use a full absolute path or a path relative to your home folder.".into());
     }
-    if candidate.is_absolute() {
-        Ok(candidate.to_path_buf())
-    } else {
-        Ok(user_home_directory()?.join(candidate))
-    }
+    Ok(user_home_directory()?.join(relative))
 }
 
 fn resolve_user_path(value: &str) -> Result<PathBuf, String> {
-    let candidate = Path::new(value.trim());
-    if value.trim().is_empty() {
-        return Err("Provide a file or folder path.".into());
-    }
-    if !candidate.is_absolute()
-        && candidate
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_)))
-    {
-        return Err("Use a full absolute path or a path relative to your home folder.".into());
-    }
-    let joined = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        user_home_directory()?.join(candidate)
-    };
-    joined
+    resolve_wait_path(value)?
         .canonicalize()
         .map_err(|e| format!("Could not access that path: {e}"))
 }
 
 fn resolve_write_destination(value: &str) -> Result<PathBuf, String> {
-    let candidate = Path::new(value.trim());
-    if value.trim().is_empty()
-        || (!candidate.is_absolute()
-            && candidate
-                .components()
-                .any(|c| matches!(c, Component::Prefix(_))))
-    {
-        return Err("Use a full absolute path or a path relative to your home folder.".into());
+    let joined = resolve_wait_path(value)?;
+    let mut existing = joined.parent().ok_or("Choose a file path.")?;
+    let mut missing = Vec::new();
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(existing.file_name().ok_or("Could not access the destination folder.")?);
+                existing = existing.parent().ok_or("Could not access the destination folder.")?;
+            }
+            Err(error) => return Err(format!("Could not access the destination folder: {error}")),
+        }
     }
-    let joined = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        user_home_directory()?.join(candidate)
-    };
-    let parent = joined
-        .parent()
-        .ok_or("Choose a file path.")?
+    let mut parent = existing
         .canonicalize()
         .map_err(|e| format!("Could not access the destination folder: {e}"))?;
+    if !parent.is_dir() {
+        return Err("The destination's parent must be a folder.".into());
+    }
+    parent.extend(missing.into_iter().rev());
     let name = joined
         .file_name()
         .ok_or("Choose a file path, not a folder path.")?;
@@ -3200,6 +3405,43 @@ fn resolve_write_destination(value: &str) -> Result<PathBuf, String> {
         Err(error) => return Err(format!("Could not inspect destination: {error}")),
     }
     Ok(destination)
+}
+
+#[cfg(test)]
+mod file_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_a_file_inside_missing_folders() {
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let unique = format!(
+            "orbit-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = base.join(unique).join("nested").join("a.txt");
+        assert_eq!(resolve_write_destination(path.to_str().unwrap()).unwrap(), path);
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn tilde_and_plain_relative_paths_use_the_home_folder() {
+        let home = user_home_directory().unwrap();
+        let expected = home.join("orbit-path-test.txt");
+        assert_eq!(resolve_wait_path("~/orbit-path-test.txt").unwrap(), expected);
+        assert_eq!(resolve_wait_path("orbit-path-test.txt").unwrap(), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_paths_with_an_implicit_drive_or_drive_directory() {
+        for path in [r"\orbit-path-test.txt", r"C:orbit-path-test.txt", r"~\C:orbit-path-test.txt"] {
+            assert!(resolve_wait_path(path).is_err(), "{path}");
+        }
+    }
 }
 
 fn read_capped<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
@@ -3505,7 +3747,7 @@ if ($exact.Count -eq 1) {{
                 .map_err(|_| "Could not prepare the screen capture.".into())
         }
         "inspect_desktop" => inspect_desktop_ui(args.get("window_title").and_then(Value::as_str)),
-        "relay_round" => relay_round(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(20), state),
+        "relay_round" => relay_round(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(20), args.get("run").and_then(Value::as_bool).unwrap_or(false), state),
         "set_window_text" => set_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("text").and_then(Value::as_str).ok_or("Text is required.")?, args.get("submit").and_then(Value::as_bool).unwrap_or(false), state),
         "read_window" => read_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize, args.get("from_end").and_then(Value::as_bool).unwrap_or(false)),
         "click_ui_element" => {
@@ -3596,6 +3838,12 @@ if ($exact.Count -eq 1) {{
                 return Err("File writes are limited to 512 KB.".into());
             }
             let destination = resolve_write_destination(path)?;
+            state.require_running_turn()?;
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Could not create the parent folder: {e}"))?;
+            }
+            state.require_running_turn()?;
             fs::write(&destination, content)
                 .map_err(|e| format!("Could not write the file: {e}"))?;
             Ok(format!("Wrote {} bytes to {}", content.len(), path))
@@ -3739,6 +3987,12 @@ if ($exact.Count -eq 1) {{
             }
             run_terminal_command(&directory, command, state)
         }
+        #[cfg(windows)]
+        "rea_inspect" => {
+            let folder = args.get("path").and_then(Value::as_str).ok_or("An application folder is required.")?;
+            let runtime = app.path().resource_dir().map_err(|_| "Could not find Orbit's runtime resources.")?.join("rea-runtime");
+            rea::inspect(&runtime, &resolve_user_path(folder)?, || state.require_running_turn())
+        }
         n if harness_tools::is_harness_tool(n) => {
             state.require_running_turn()?;
             harness_tools::run(n, &args, &user_home_directory()?, &resolve_user_path)
@@ -3844,7 +4098,7 @@ pub fn run() {
         })
         .manage(AgentState::default())
         .manage(MouseOverlayState::default())
-        .invoke_handler(tauri::generate_handler![take_relay_log, take_resume_flag, 
+        .invoke_handler(tauri::generate_handler![take_relay_log,
             app_build_info,
             read_image_data_url,
             check_for_update,
@@ -4049,42 +4303,28 @@ async fn detect_local_servers() -> Result<Vec<Value>, String> {
     Ok(found)
 }
 
+fn model_http_error(status: reqwest::StatusCode, body: &str) -> String {
+    let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let detail = json.pointer("/error/message")
+        .or_else(|| json.get("error"))
+        .or_else(|| json.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(body)
+        .trim();
+    let detail: String = detail.chars().take(500).collect();
+    if detail.is_empty() {
+        format!("Model service returned HTTP {status}.")
+    } else {
+        format!("Model service returned HTTP {status}: {detail}")
+    }
+}
+
 fn local_ai_error(e: &reqwest::Error) -> String {
     if e.is_connect() { "Could not reach local AI: no model is running at that address. Start your local server, or tap Connect a model.".to_string() } else { format!("Could not reach local AI: {e:?}") }
 }
 
 mod wait_tool;
 mod weather_tool;
-
-#[tauri::command]
-fn take_resume_flag() -> bool {
-    let path = std::env::temp_dir().join("orbit-resume.flag");
-    let fresh = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age.as_secs() < 1800);
-    std::fs::remove_file(&path).is_ok() && fresh
-}
-
-#[cfg(windows)]
-fn save_handoff(title_filter: &str, control_name: &str, state: &AgentState) -> Result<String, String> {
-    let ask = "Usage is almost out. Reply with only one code block, no nested fences. First line: # HANDOFF FILE. Last line: # END HANDOFF. Between them write a short handoff: goal, current state, git state, next steps, rules.";
-    set_window_text(title_filter, control_name, ask, true, state)?;
-    for _ in 0..25 {
-        std::thread::sleep(Duration::from_secs(7));
-        state.require_running_turn()?;
-        if let Some(doc) = copy_last_code_block(title_filter) {
-            let doc = doc.trim();
-            if doc.starts_with("# HANDOFF FILE") && doc.ends_with("# END HANDOFF") {
-                let path = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("orbit-handoff.md");
-                std::fs::write(&path, doc).map_err(|e| e.to_string())?;
-                return Ok(format!("USAGE LIMIT. Handoff saved to {}. ", path.display()));
-            }
-        }
-    }
-    Ok("USAGE LIMIT. No handoff reply arrived, nothing saved. ".into())
-}
 
 #[cfg(windows)]
 fn relay_read_only(block: &str) -> bool {
@@ -4093,9 +4333,11 @@ fn relay_read_only(block: &str) -> bool {
         let chained = l.contains([';', '&', '|', '(', ')', '{', '}', '$', '`', '>', '<', '@']);
         let risky = l.contains("--output") || l.contains("--ext-diff") || l.contains("--textconv") || l.contains("\\\\");
         let words: Vec<&str> = l.split_whitespace().collect();
-        let known = match words.as_slice() {
+        let orig: Vec<&str> = line.split_whitespace().collect();
+        let git_c = orig.len() >= 4 && orig[0].eq_ignore_ascii_case("git") && orig[1] == "-C" && !orig[2].starts_with('-') && matches!(words[3], "status" | "log");
+        let known = git_c || match words.as_slice() {
             ["git", "status" | "log", ..] => true,
-            [first, ..] => ["get-content", "select-string", "get-childitem", "get-item", "test-path", "get-date"].contains(first),
+            [first, ..] => ["get-content", "select-string", "get-childitem", "get-item", "test-path", "get-date", "hostname"].contains(first),
             [] => false,
         };
         known && !chained && !risky
@@ -4107,6 +4349,9 @@ mod relay_read_only_tests {
     #[test]
     fn only_plain_reads_pass() {
         assert!(super::relay_read_only("# note\ngit status\nGet-Content a.txt"));
+        assert!(super::relay_read_only("git -C C:\\dev\\local-orbit status -sb"));
+        assert!(super::relay_read_only("hostname"));
+        for bad in ["git -c core.pager=x status", "git -C C:\\dev\\x status; whoami", "git -C --exec-path status"] { assert!(!super::relay_read_only(bad), "{bad}"); }
         for bad in ["git status; whoami", "git log --output=x", "Get-Content (whoami)", "whoami", "git status\rwhoami"] {
             assert!(!super::relay_read_only(bad), "{bad}");
         }
@@ -4132,6 +4377,10 @@ fn relay_user_allows(block: &str) -> bool {
 static CLIP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static CLIP_ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn relay_full_access(state: &AgentState) -> bool {
+    state.access_mode.lock().map(|mode| matches!(*mode, AccessMode::Full)).unwrap_or(false)
+}
 
 static RELAY_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -4191,6 +4440,31 @@ mod text_tool_call_tests {
 mod relay_intent_tests {
     use super::*;
     #[test]
+    fn relay_asks_user_looks_only_at_the_end() {
+        assert!(relay_asks_user("Done.\nDo you want to run this?\nCopy\nRead aloud\nRetry"));
+        assert!(!relay_asks_user("why? it looped.\na\nb\nc\nd\ne\nrun it\nRetry"));
+    }
+    #[test]
+    fn relay_stops_at_usage_banners() {
+        assert_eq!(relay_usage_limit("Older reply\nOver 93% of your session limit. Resets at noon."), Some("Over 93% of your session limit. Resets at noon."));
+        assert!(relay_usage_limit("You’ve hit your session limit.").is_some());
+        assert!(relay_usage_limit("You've used 20% of your limit.").is_none());
+        assert!(relay_usage_limit(&format!("Usage limit reached\n{}", "other text\n".repeat(30))).is_none());
+    }
+
+    #[test]
+    fn model_error_keeps_provider_detail_without_relabeling_it() {
+        assert_eq!(model_http_error(reqwest::StatusCode::BAD_REQUEST, r#"{"error":{"message":"context length exceeded"}}"#),
+            "Model service returned HTTP 400 Bad Request: context length exceeded");
+    }
+
+    #[test]
+    fn relay_window_busy_sees_the_stop_button() {
+        assert!(relay_window_busy("hi\n[Button] Stop response\nx"));
+        assert!(relay_window_busy("hi\n[Button] Stop generating"));
+        assert!(!relay_window_busy("press the Stop response button to stop")); assert!(!relay_window_busy(&format!("Stop response\n{}", "x\n".repeat(20)))); assert!(relay_window_busy(&format!("{}Assistant is responding", "x\n".repeat(20))));
+    }
+    #[test]
     fn relay_round_description_needs_no_marker_word() {
         let defs = tool_definitions();
         let def = defs.iter().find(|d| d["function"]["name"] == "relay_round").expect("relay_round tool missing");
@@ -4212,5 +4486,27 @@ mod wait_condition_tests {
             .find(|d| d["function"]["name"] == "wait_for_condition")
             .expect("wait_for_condition tool missing");
         assert_eq!(def["function"]["parameters"]["required"][0], "condition");
+    }
+}
+
+#[cfg(test)]
+mod relay_output_tests {
+    use super::{last_chars, relay_finished};
+
+    #[test]
+    fn long_output_keeps_the_end() {
+        let long = format!("{}Exit code: 1", "x".repeat(5000));
+        let cut = last_chars(&long, 3500);
+        assert_eq!(cut.chars().count(), 3500);
+        assert!(cut.ends_with("Exit code: 1"));
+        assert_eq!(last_chars("short", 3500), "short");
+    }
+
+    #[test]
+    fn done_and_refusal_stop_the_loop() {
+        assert!(relay_finished("The other window said ORBIT-DONE. The relay is finished; stop here."));
+        assert!(relay_finished("The user said No to clipboard access."));
+        assert!(relay_finished("USAGE LIMIT. Handoff saved."));
+        assert!(!relay_finished("Ran a 20 character block."));
     }
 }

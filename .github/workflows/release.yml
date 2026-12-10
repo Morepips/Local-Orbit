@@ -22,6 +22,9 @@ jobs:
       - run: cargo audit --target-os windows
         working-directory: src-tauri
       - run: cargo install tauri-cli --version "^2" --locked
+      - name: Stage bundled REA runtime
+        shell: pwsh
+        run: ./.github/scripts/stage-rea.ps1
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

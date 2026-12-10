@@ -63,7 +63,7 @@ pub fn run(command: &str, timeout_secs: u64, reset: bool) -> Result<String, Stri
                     push(&mut output, before, &mut truncated);
                     *slot = Some(shell);
                     let note = if truncated { "[output truncated]\n" } else { "" };
-                    return Ok(format!("{output}{note}Exit code: {}", code.trim()));
+                    return Ok(format!("{note}{output}Exit code: {}", code.trim()));
                 }
                 push(&mut output, &line, &mut truncated);
             }
@@ -79,12 +79,16 @@ fn push(output: &mut String, line: &str, truncated: &mut bool) {
     if line.is_empty() {
         return;
     }
-    if output.len() + line.len() > MAX_OUTPUT {
-        *truncated = true;
-        return;
-    }
     output.push_str(line);
     output.push('\n');
+    if output.len() > MAX_OUTPUT {
+        let mut cut = output.len() - MAX_OUTPUT;
+        while !output.is_char_boundary(cut) {
+            cut += 1;
+        }
+        output.drain(..cut);
+        *truncated = true;
+    }
 }
 
 /// Builds a single input line, so multi-line commands and quotes arrive intact.

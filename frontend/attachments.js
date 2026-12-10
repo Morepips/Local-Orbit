@@ -89,7 +89,8 @@ const ORBIT_SPK_SVG = '<svg viewBox="0 0 20 20" width="14" height="14" fill="non
     const files = [...(event.clipboardData?.files || [])].filter((file) => /^(image|video)\//.test(file.type));
     if (files.length) { event.preventDefault(); add(files); return; }
     const text = event.clipboardData?.getData('text/plain') || '';
-    if (text.length > 500 || text.split('\n').length > 8) {
+    // Keep ordinary multi-sentence prompts in the composer so agent tools can run.
+    if (text.length > 4000 || text.split('\n').length > 8) {
       if (text.length > MAX_TEXT) { note('Paste is over 100 KB, so it went in as plain text'); return; }
       if (items.length + loading >= MAX_ITEMS) { note('Up to ' + MAX_ITEMS + ' attachments per message'); return; }
       event.preventDefault();

@@ -20,6 +20,7 @@ The agent can run commands with your Windows account's full permissions and cont
 - Type `/run Get-Date` to execute an exact PowerShell command using the current approval mode. Natural-language requests still use the model.
 - Model switching, generation settings, optional thinking mode, and a speed readout per reply.
 - Agent tools for files, the terminal, Windows UI Automation, and screen capture with Windows OCR and mouse and keyboard input. Needs a model that supports tool calling.
+- Bundled [REA](https://github.com/morluto/rea) for static JavaScript and Electron application structure reports. Ask Orbit to inspect a local application folder with REA.
 - Ask and Full access modes, with each action visible while it runs.
 - A click-through desktop overlay with a pointer marker. Press **Shift + Esc** or click **Stop** to cancel the current turn.
 - Editable skills with templates, local chat history, and an Incognito option per chat.
@@ -30,18 +31,19 @@ The agent can run commands with your Windows account's full permissions and cont
 
 Download the latest installer from [Releases](https://github.com/Morepips/Local-Orbit/releases). Windows may show a SmartScreen warning because the installer is not code-signed with a Windows certificate. Windows only for now.
 
-You also need a local model server that exposes an OpenAI-compatible `/v1` endpoint. In **Settings → Local AI**, choose an Ollama, LM Studio, or llama.cpp preset, or enter a custom local endpoint, then connect.
+You also need a local model server that exposes an OpenAI-compatible `/v1` endpoint. In **Settings â†’ Local AI**, choose an Ollama, LM Studio, or llama.cpp preset, or enter a custom local endpoint, then connect.
 
-Orbit starts with the server's defaults. Use the reasoning menu next to the model picker for **Fast** replies or **Deep** effort on more involved tasks. **Settings → Local AI** has reply length and creativity controls, plus advanced sampling options for compatible servers. Reasoning effort also applies when the agent calls a model between tool steps. GPU placement and speculative decoding are configured on the model server.
+Orbit starts with the server's defaults. Use the reasoning menu next to the model picker for **Fast** replies or **Deep** effort on more involved tasks. **Settings â†’ Local AI** has reply length and creativity controls, plus advanced sampling options for compatible servers. Reasoning effort also applies when the agent calls a model between tool steps. GPU placement and speculative decoding are configured on the model server.
 
 Windows may list an older Local Orbit installation separately from Orbit. Keep app data if you uninstall the older entry so Orbit retains your chats and settings.
 
 ## Build from source
 
-Install the Rust toolchain and the [Tauri prerequisites for Windows](https://v2.tauri.app/start/prerequisites/). The frontend is plain HTML, CSS, and JavaScript, so Node.js is not needed.
+Install the Rust toolchain and the [Tauri prerequisites for Windows](https://v2.tauri.app/start/prerequisites/). The frontend is plain HTML, CSS, and JavaScript. On Windows, the build uses PowerShell 7 to stage the pinned REA and Node.js runtime in the installer. End users do not need a separate Node.js installation.
 
 ```powershell
 cargo install tauri-cli --version "^2"
+pwsh -NoProfile -File .github/scripts/stage-rea.ps1
 cd src-tauri
 cargo tauri dev
 ```
@@ -51,7 +53,7 @@ To build an installer, run `cargo tauri build`. The `run-local-orbit.cmd` script
 ## Privacy and security
 
 - For reading public HTTPS pages, Orbit can extract page text and link labels in a separate HTTP client. It uses an exact link supplied in the request or returned by public search, checks and pins the public address, and fetches only HTML. The reader does not send your browser cookies, execute page scripts, follow redirects, or use your signed-in tabs. Interactive browsing still uses the desktop tools and your selected access mode.
-- Orbit sends model requests to the configured loopback endpoint. Background web research uses DuckDuckGo or a user-configured local SearXNG service without opening a browser. Orbit omits raw search tool queries and results from saved history. User messages and final answers follow the chat history setting.
+- Orbit sends model requests to the configured loopback endpoint. Background web research uses DuckDuckGo with the keyless [Mwmbl API](https://developer.mwmbl.org/) as a fallback when DuckDuckGo blocks a lookup. Both services enforce rate limits, and Orbit waits before trying a throttled provider again. Mwmbl says it does not retain search queries. See its [API privacy policy](https://developer.mwmbl.org/privacy/). Set `ORBIT_SEARXNG_URL` to use your local SearXNG service as the sole search provider. Orbit omits raw search tool queries and results from saved history. User messages and final answers follow the chat history setting.
 - Full access runs tools without approval prompts. The agent is told to ask before deleting, sending, buying, or installing, but a model can ignore that instruction. Use Ask mode when it matters.
 - Raw screen captures and screenshot OCR go only to your local endpoint, stay in memory, and are stripped from saved history. Assistant replies may include text read from the screen.
 - Chat history stays on your device and can be deleted per chat or wiped in settings.
