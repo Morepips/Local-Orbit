@@ -437,6 +437,8 @@ struct ModelList {
 #[derive(Deserialize)]
 struct ModelEntry {
     id: String,
+    #[serde(default)]
+    meta: Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -648,7 +650,26 @@ fn client() -> Result<Client, String> {
 }
 
 #[tauri::command]
-async fn list_models(endpoint: String) -> Result<Vec<String>, String> {
+async fn local_token_count(endpoint: String, text: String) -> Result<usize, String> {
+    let mut url = local_endpoint(&endpoint)?;
+    let base = url.path().trim_end_matches('/');
+    let path = format!("{}/tokenize", base.strip_suffix("/v1").unwrap_or(base));
+    url.set_path(&path);
+    let response = client()?
+        .post(url)
+        .timeout(Duration::from_secs(10))
+        .json(&json!({"content": text, "add_special": false}))
+        .send()
+        .await
+        .and_then(|result| result.error_for_status())
+        .map_err(|e| local_ai_error(&e))?;
+    let data: Value = response.json().await.map_err(|e| local_ai_error(&e))?;
+    data["tokens"].as_array().map(Vec::len)
+        .ok_or_else(|| "Missing token count".to_string())
+}
+
+#[tauri::command]
+async fn list_models(endpoint: String) -> Result<Vec<Value>, String> {
     let url = api_url(&endpoint, "models")?;
     let response = client()?
         .get(url)
@@ -665,7 +686,10 @@ async fn list_models(endpoint: String) -> Result<Vec<String>, String> {
         .json::<ModelList>()
         .await
         .map_err(|_| "The endpoint did not return an OpenAI-compatible model list.".to_string())?;
-    Ok(result.data.into_iter().map(|model| model.id).collect())
+    Ok(result.data.into_iter().map(|model| json!({
+        "id": model.id,
+        "context": model.meta.get("n_ctx").and_then(Value::as_u64)
+    })).collect())
 }
 
 #[tauri::command]
@@ -699,9 +723,36 @@ async fn send_chat_inner(
         settings.apply_to(&mut body)?;
     }
     let started = Instant::now();
+    let reply = request_plain_reply(url.clone(), &body, started).await?;
+    if is_unhandled_tool_reply(&reply.content) {
+        return retry_plain_reply(url, body, started).await;
+    }
+    Ok(reply)
+}
+
+fn is_unhandled_tool_reply(content: &str) -> bool {
+    let text = content.trim_start();
+    text.starts_with("<tool_call>") || text.starts_with("<function=")
+}
+
+async fn retry_plain_reply(url: Url, mut body: Value, started: Instant) -> Result<ChatResult, String> {
+    if let Some(object) = body.as_object_mut() {
+        object.remove("tools");
+        object.remove("tool_choice");
+    }
+    let messages = body["messages"].as_array_mut().ok_or("Missing message history.")?;
+    messages.push(json!({"role": "user", "content": "Answer my previous request directly using the information available. No tools are available for this reply. Do not output tool calls or claim you performed actions. If you need more information, say what is missing."}));
+    let reply = request_plain_reply(url, &body, started).await?;
+    if is_unhandled_tool_reply(&reply.content) {
+        return Err("The model returned a tool request instead of an answer. Try rephrasing your question.".into());
+    }
+    Ok(reply)
+}
+
+async fn request_plain_reply(url: Url, body: &Value, started: Instant) -> Result<ChatResult, String> {
     let response = client()?
         .post(url)
-        .json(&body)
+        .json(body)
         .send()
         .await
         .map_err(|e| local_ai_error(&e))?;
@@ -3357,6 +3408,15 @@ async fn agent_chat_inner(
         _ => Vec::new(),
     };
     let (message, content, calls) = recover_tool_call(message, content, calls, &tools);
+    if calls.is_empty() && is_unhandled_tool_reply(&content) {
+        let reply = retry_plain_reply(url, body, chat_started).await?;
+        return Ok(AgentReply {
+            stats: reply.stats,
+            message: json!({"role": "assistant", "content": reply.content}),
+            content: reply.content,
+            tool_calls: Vec::new(),
+        });
+    }
     for call in &calls {
         let provided = tools.iter().any(|tool| {
             tool.pointer("/function/name").and_then(Value::as_str) == Some(call.function.name.as_str())
@@ -4174,6 +4234,7 @@ pub fn run() {
             close_main_window,
             list_models,
             detect_local_servers,
+            local_token_count,
             send_chat,
             set_agent_working,
             get_mouse_overlay_state,
@@ -4491,6 +4552,15 @@ fn recover_tool_call(mut message: Value, content: String, calls: Vec<AgentToolCa
 
 #[cfg(test)]
 mod text_tool_call_tests {
+    #[test]
+    fn tool_markup_in_place_of_an_answer_needs_a_retry() {
+        let raw = "<tool_call> <function=read_public_page> <parameter=url> https://example.org/ </parameter> </function> </tool_call>";
+        assert!(super::is_unhandled_tool_reply(raw));
+        assert!(super::is_unhandled_tool_reply("  <function=read_public_page>"));
+        assert!(!super::is_unhandled_tool_reply(&format!("Example: {raw}")));
+        assert!(!super::is_unhandled_tool_reply("Here is an answer."));
+    }
+
     #[test]
     fn offered_tools_respect_exclusions_with_either_catalog() {
         for compact in [false, true] {

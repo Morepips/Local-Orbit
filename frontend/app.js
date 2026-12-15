@@ -448,7 +448,11 @@ function pauseForUncertainDesktopAction(placeholder, error) {
   addActivity(note); messages.push({ role: 'assistant', content: note }); saveCurrentChat();
 }
 async function runDirectChat(placeholder, generation, media = []) { workEtaActivity = media.length ? (media[0].kind === "video" ? "Watching video" : media[0].kind === "image" ? "Looking at image" : "Reading attachment") + " \u00b7 " + String(media[0].name || "").slice(0, 40) : "Thinking"; updateWorkEta(); workEtaActivity = media.length ? (media[0].kind === "video" ? "Watching video" : media[0].kind === "image" ? "Looking at image" : "Reading attachment") + " \u00b7 " + String(media[0].name || "").slice(0, 40) : "Thinking"; updateWorkEta();
-  const plainMessages = messages.filter((item) => ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' && !item.tool_calls).slice(-8);
+  const destination = endpoint;
+  const model = selectedModel;
+  const plainMessages = await recentConversation(messages.filter((item) => ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' && !item.tool_calls));
+  if (generation !== conversationGeneration) return;
+  if (endpoint !== destination || selectedModel !== model) throw new Error('Model changed. Please resend the message.');
   const system = 'You are Orbit, a helpful local assistant. Answer directly and do not claim to have taken an action. ' + assistantGuidance;
   const requestMessages = [
     { role: 'system', content: system + ' ' + statisticsGuidance + ' Answer general questions from your own knowledge. For an undated ranking, give a reasonable illustrative ranking and state the assumptions instead of asking to use tools.' },
@@ -479,6 +483,49 @@ function showLookupUnavailable(placeholder) {
   messages.push({ role: 'assistant', content });
   return content;
 }
+let modelContexts = new Map();
+function usesExtendedContext() {
+  return (modelContexts.get(selectedModel) || 0) >= 32768;
+}
+
+// Leave room for framing and output, plus the active tool trace in agent mode.
+async function recentConversation(items, agent = false, current = '') {
+  if (!usesExtendedContext()) return items.slice(agent ? -6 : -8);
+  const destination = endpoint;
+  const budget = modelContexts.get(selectedModel) - 8192 - (agent ? 16384 : 1024);
+  const encoder = new TextEncoder();
+  const lines = items.map(item => agent ? JSON.stringify(item.content) : item.content);
+  const bytes = lines.map(line => encoder.encode(line).length + 32);
+  const currentBytes = encoder.encode(current).length;
+  let remaining = budget - currentBytes;
+  let start = items.length;
+  while (start > 0 && bytes[start - 1] <= remaining) remaining -= bytes[--start];
+  if (start > 0 && (agent || items.length > 1)) {
+    // Use the running model's tokenizer only when the cheap byte bound is exceeded.
+    const fits = async index => {
+      const text = [current, ...lines.slice(index)].join('\n');
+      const count = await invoke('local_token_count', { endpoint: destination, text });
+      return count + 32 * (items.length - index) <= budget;
+    };
+    try {
+      if (await fits(0)) start = 0;
+      else {
+        let low = 0;
+        while (start - low > 1) {
+          const mid = Math.floor((low + start) / 2);
+          if (await fits(mid)) start = mid;
+          else low = mid;
+        }
+      }
+    } catch {
+      // Keep the conservative suffix when the local tokenizer is unavailable.
+    }
+  }
+  if (!agent && items.length) start = Math.min(start, items.length - 1);
+  if (items[start]?.role === 'assistant') start++;
+  return items.slice(start);
+}
+
 function compactPriorAgentTrace() {
   const system = messages[0]?.role === 'system' ? messages[0] : null;
   // Remember which tools ran for each reply before the traces are dropped.
@@ -494,7 +541,7 @@ function compactPriorAgentTrace() {
   const conversation = messages.filter((item) =>
     ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' && !item.tool_calls
   );
-  messages = [...(system ? [system] : []), ...conversation.slice(-8)];
+  messages = [...(system ? [system] : []), ...(usesExtendedContext() ? conversation : conversation.slice(-8))];
 }
 
 function requestNeedsToolEvidence(requestText) {
@@ -509,7 +556,7 @@ function withEarlierTurns(user, prior) {
   const lines = prior
     .filter((item) => typeof item.content === 'string' && ['user', 'assistant'].includes(item.role))
     .map((item) => {
-      const text = item.content.replace(/\s+/g, ' ').trim().slice(0, 300);
+      const text = usesExtendedContext() ? JSON.stringify(item.content) : item.content.replace(/\s+/g, ' ').trim().slice(0, 300);
       if (item.role === 'user') return `- User asked: ${text}`;
       return `  Outcome (${item.toolsUsed?.length ? 'tools used: ' + item.toolsUsed.join(', ') : 'no tools ran'}): ${text}`;
     });
@@ -517,8 +564,10 @@ function withEarlierTurns(user, prior) {
   return { ...user, content: `Record of finished turns, only for understanding references such as "it". It is not the result of the new request.\n${lines.join('\n')}\n\nNew request: ${user.content}` };
 }
 
-function recentAgentContext(turnStart, retryMessage) {
-  const priorConversation = messages.slice(1, turnStart).slice(-6);
+async function recentAgentContext(turnStart, retryMessage, generation) {
+  const priorConversation = await recentConversation(messages.slice(1, turnStart), true,
+    typeof messages[turnStart]?.content === 'string' ? messages[turnStart].content : '');
+  if (generation !== conversationGeneration) throw new Error('Conversation changed.');
   const user = messages[turnStart];
   const trace = messages.slice(turnStart + 1);
   const rounds = trace.flatMap((message, index) => message.tool_calls?.length ? [index] : []);
@@ -1307,7 +1356,7 @@ rules.push("When the request is vague or points at something it does not describ
         const tool_calls = [{ id: createId(), type: 'function', function: { name: 'get_weather', arguments: JSON.stringify({ place: directWeatherPlace }) } }];
         response = { content: '', tool_calls, message: { role: 'assistant', content: '', tool_calls } };
       } else {
-        response = await invoke('agent_chat', { endpoint: modelEndpoint, model: turnModel, messages: recentAgentContext(turnStart, [retryMessage, checkpoint].filter(Boolean).join('\n\n')), generation: currentGenerationPayload(), turnId: generation, excludedTools, requireTool });
+        response = await invoke('agent_chat', { endpoint: modelEndpoint, model: turnModel, messages: await recentAgentContext(turnStart, [retryMessage, checkpoint].filter(Boolean).join('\n\n'), generation), generation: currentGenerationPayload(), turnId: generation, excludedTools, requireTool });
       }
       retryMessage = '';
       requireTool = false;
@@ -1331,7 +1380,7 @@ rules.push("When the request is vague or points at something it does not describ
       throw error;
     }
     if (generation !== conversationGeneration) return;
-    if (response.stats) recordTurnStats(response.stats, response.content); if (!response.tool_calls?.length && typeof response.content === "string" && /<function=/.test(response.content)) { const parsed = [...response.content.matchAll(/<function=([\w-]+)>([\s\S]*?)<\/function>/g)].map((m) => { const args = {}; for (const p of m[2].matchAll(/<parameter=([\w-]+)>([\s\S]*?)<\/parameter>/g)) args[p[1]] = p[2].replace(/^\n|\n$/g, ""); return { id: createId(), type: "function", function: { name: m[1], arguments: JSON.stringify(args) } }; }); if (parsed.length) response = { ...response, content: response.content.split("<tool_call>")[0].trim(), tool_calls: parsed, message: { role: "assistant", content: "", tool_calls: parsed } }; }
+    if (response.stats) recordTurnStats(response.stats, response.content);
     const noProgress = (roundsWithoutProgress >= 3 || rounds >= (needsWebLookup ? 12 : 40)) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
       if (needsWebLookup && !hasSearchResults) {
@@ -1362,7 +1411,7 @@ rules.push("When the request is vague or points at something it does not describ
       let finalText = '';
       if (noProgress && hasSuccessfulTool) {
         try {
-          const last = await invoke('agent_chat', { endpoint: modelEndpoint, model: turnModel, messages: recentAgentContext(turnStart, 'No more tool calls are available. Answer the user now in plain text, using only the evidence already retrieved in this conversation. Say clearly what you could not confirm.'), generation: currentGenerationPayload(), turnId: generation, excludedTools: ['*'], requireTool: false });
+          const last = await invoke('agent_chat', { endpoint: modelEndpoint, model: turnModel, messages: await recentAgentContext(turnStart, 'No more tool calls are available. Answer the user now in plain text, using only the evidence already retrieved in this conversation. Say clearly what you could not confirm.', generation), generation: currentGenerationPayload(), turnId: generation, excludedTools: ['*'], requireTool: false });
           finalText = String(last?.content || '').trim();
         } catch { finalText = ''; }
         if (generation !== conversationGeneration) return;
@@ -1691,10 +1740,12 @@ async function connectProvider() {
   }
   setStatus('Checking local endpoint…');
   try {
-    const models = await invoke('list_models', { endpoint: candidate });
+    const entries = await invoke('list_models', { endpoint: candidate });
+    const models = entries.map(entry => entry.id);
     if (attempt !== providerConnectAttempt) return false;
     if (!models.length) throw new Error('No models were returned by the local service.');
     endpoint = candidate;
+    modelContexts = new Map(entries.map(entry => [entry.id, entry.context]));
     selectedModel = [preferredModel, selectedModel, ...models].find((model) => models.includes(model));
     preferredModel = selectedModel;
     [$('model'), $('modelPicker')].forEach((select) => { select.replaceChildren(...models.map((name) => new Option(name, name))); select.value = selectedModel; });
