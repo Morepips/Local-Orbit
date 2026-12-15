@@ -664,3 +664,4 @@ html body #messages{padding-inline:24px!important;box-sizing:border-box!importan
   .activityitem{display:grid;grid-template-columns:auto 1fr;gap:4px}
   .activityitem span{grid-column:1/-1}
 }
+.tool-group.live .tool-activity.failed{display:none!important}
