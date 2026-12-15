@@ -1764,7 +1764,7 @@ rules.push("When the request is vague or points at something it does not describ
 
     }
     if (screenContext) messages.push(screenContext);
-    roundsWithoutProgress = madeProgress ? 0 : roundsWithoutProgress + 1; readOnlyStreak = nonReadRound || needsWebLookup ? 0 : readOnlyStreak + 1; if (readOnlyStreak >= 10) roundsWithoutProgress = Math.max(roundsWithoutProgress, 3);
+    roundsWithoutProgress = madeProgress ? 0 : roundsWithoutProgress + 1; readOnlyStreak = nonReadRound || needsWebLookup ? 0 : readOnlyStreak + Math.max(1, response.tool_calls?.length || 1); if (readOnlyStreak >= 10) roundsWithoutProgress = Math.max(roundsWithoutProgress, 3);
     const toolStates = [...toolGroup.items.querySelectorAll('.tool-activity-status')].map((item) => item.dataset.status || item.textContent);
     const lastState = toolStates.at(-1);
     const allCompleted = toolStates.length > 0 && toolStates.every((state) => state === 'Completed');
