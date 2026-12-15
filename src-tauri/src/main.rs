@@ -2135,7 +2135,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
     let mut report: Vec<String> = Vec::new();
     for (i, block) in queue.iter().enumerate() {
         state.require_running_turn()?;
-        if !relay_read_only(block) && !relay_user_allows(block) {
+        if !relay_read_only(block) && !relay_full_access(state) && !relay_user_allows(block) {
             report.push(format!("[{} of {total}] The user said No to this command, or it was too long to approve. Stopped. {} later command(s) did not run.", i + 1, total - i - 1));
             break;
         }
