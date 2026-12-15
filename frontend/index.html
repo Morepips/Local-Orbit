@@ -92,8 +92,15 @@
         <div class="messages" id="messages"></div>
         <section class="page hide" id="agentPage">
           <div class="eyebrow">YOUR DESKTOP SESSION</div><h1>Activity</h1>
-          <p class="pageintro">Recent model requests, tool actions, and errors from this session.</p>
-          <div class="activityhead"><h2>Recent actions</h2><button class="subtle" data-action="clear-activity">Clear</button></div>
+          <p class="pageintro">Track requests, tool actions and model performance during this session.</p>
+          <div class="activityhead">
+            <div class="activity-switch" role="group" aria-label="Activity view">
+              <button data-action="show-actions" aria-controls="activityLog" aria-pressed="true">Recent actions</button>
+              <button data-action="show-stats" aria-controls="modelStats" aria-pressed="false">Model stats</button>
+            </div>
+            <button class="subtle" data-action="clear-activity">Clear log</button>
+          </div>
+          <div id="modelStats" class="hide"></div>
           <div id="activityLog" class="activitylog"><div class="empty">No activity yet. Send a message to see tool steps here.</div></div>
         </section>
       </section>

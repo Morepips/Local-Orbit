@@ -632,3 +632,35 @@ html body .msg-actions{align-items:center;min-height:24px}html body .msg-actions
 
 /* padding-fix */
 html body #messages{padding-inline:24px!important;box-sizing:border-box!important}
+
+/* Activity uses the page theme and scales with the space left by the sidebar. */
+#agentPage{container-type:inline-size;font-variant-numeric:tabular-nums}
+.activity-switch{display:flex;gap:20px}
+.activity-switch button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:12px 0;color:var(--muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.activity-switch button:hover{color:var(--text)}
+.activity-switch button[aria-pressed=true]{color:var(--accent);border-color:currentColor}
+.activityitem time{min-width:60px;line-height:18px}
+.event-kind{color:var(--accent);font-size:11px;min-width:50px}
+.event-kind.issue{color:color-mix(in srgb,#ef6464 72%,var(--text))}
+.activityitem span,.call-line span,.stats-context{overflow-wrap:anywhere;min-width:0}
+#modelStats{border-top:1px solid var(--line)}
+.model-totals{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;padding-top:24px}
+.model-totals,.stats-note,.call-line small,.call-line:first-child{color:var(--muted);font-size:12px}
+.model-totals strong{display:block;margin-top:5px;color:var(--text);font-size:clamp(17px,3cqi,24px);letter-spacing:-.03em;overflow-wrap:anywhere}
+.model-totals div:first-child strong{color:var(--accent)}
+.stats-note{margin:12px 0 22px;line-height:1.6}
+.stats-context,.call-line{color:var(--sub);font-size:13px}
+.context-meter{display:block;width:100%;height:6px;appearance:none;margin:9px 0 24px}
+.context-meter::-webkit-progress-bar{background:var(--line);border-radius:6px}
+.context-meter::-webkit-progress-value{background:var(--accent);border-radius:6px}
+.call-line{display:grid;grid-template-columns:2fr repeat(4,1fr);gap:6px;text-align:right;border-bottom:1px solid var(--line);padding:12px 0}
+.call-line span:first-child,.call-line small{text-align:left}
+.call-line small{grid-column:1/-1;font-size:11px}
+@container (max-width:580px){
+  .model-totals{grid-template-columns:1fr 1fr}
+  .call-line{font-size:11px;gap:5px}
+  .activity-switch{gap:12px}
+  .activity-switch button{font-size:12px}
+  .activityitem{display:grid;grid-template-columns:auto 1fr;gap:4px}
+  .activityitem span{grid-column:1/-1}
+}

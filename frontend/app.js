@@ -67,6 +67,10 @@ let chats = [];
 let currentChatId = null;
 let conversationGeneration = 0;
 let activity = [];
+let sessionStats = emptySessionStats();
+function emptySessionStats() {
+  return { calls: [], count: 0, input: 0, missingInput: 0, output: 0, estimated: false, measuredTokens: 0, decodeSeconds: 0 };
+}
 let accessMode = 'ask';
 let homeDirectory = 'your home folder';
 let pendingApproval = null;
@@ -131,15 +135,33 @@ function finishWorkEta() {
   } catch { /* ETA history is optional. */ }
   workEtaStartedAt = 0;
 }
-function recordTurnStats(stats, outputText = '') {
+function recordTurnStats(stats, outputText = '', model = selectedModel) {
   stats ||= {};
   const usage = stats.usage || {}; const timings = stats.timings || {};
   const reportedGen = Number(usage.completion_tokens ?? timings.predicted_n ?? 0) || 0;
-  const estimateGen = !reportedGen && outputText ? Math.max(1, Math.ceil(String(outputText).trim().length / 4)) : 0;
+  const estimateGen = usage.completion_tokens == null && timings.predicted_n == null && outputText ? Math.max(1, Math.ceil(String(outputText).trim().length / 4)) : 0;
   const gen = reportedGen || estimateGen;
   const prompt = Number(usage.prompt_tokens ?? timings.prompt_n ?? 0) || 0;
   const elapsed = (Number(stats.elapsed_ms) || 0) / 1000;
   const generated = (Number(timings.predicted_ms) || 0) / 1000;
+  const session = sessionStats;
+  const hasInput = usage.prompt_tokens != null || timings.prompt_n != null;
+  const speed = generated > 0 && gen && !estimateGen ? gen / generated : null;
+  session.count++;
+  session.input += prompt;
+  if (!hasInput) session.missingInput++;
+  session.output += gen;
+  session.estimated ||= estimateGen > 0;
+  if (speed) { session.measuredTokens += gen; session.decodeSeconds += generated; }
+  session.calls.unshift({
+    model, time: new Date().toLocaleTimeString(), input: hasInput ? prompt : null,
+    output: gen, estimated: estimateGen > 0, elapsed, speed,
+    context: modelContexts.get(model), prompt: usage.prompt_tokens,
+    cached: usage.prompt_tokens_details?.cached_tokens ?? timings.cache_n,
+    reading: timings.prompt_ms, decoding: timings.predicted_ms
+  });
+  session.calls.length = Math.min(80, session.calls.length);
+  if (!$('modelStats').classList.contains('hide')) renderModelStats();
   turnStats.promptSeconds = (turnStats.promptSeconds || 0) + (Number(timings.prompt_ms) || 0) / 1000;
   turnStats.prompt += prompt; turnStats.gen += gen; turnStats.rounds += 1;
   turnStats.estimatedTokens ||= estimateGen > 0;
@@ -893,6 +915,75 @@ function copyLastResponse() {
   const button = buttons[buttons.length - 1];
   if (button) button.click(); else toast('There is no response to copy yet');
 }
+function activityNode(tag, className, text) {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+function showActivityView(stats) {
+  $('activityLog').classList.toggle('hide', stats);
+  $('modelStats').classList.toggle('hide', !stats);
+  for (const button of document.querySelectorAll('.activity-switch button')) {
+    button.setAttribute('aria-pressed', String((button.dataset.action === 'show-stats') === stats));
+  }
+  const clear = $('agentPage').querySelector('.subtle');
+  clear.dataset.action = stats ? 'reset-stats' : 'clear-activity';
+  clear.textContent = stats ? 'Reset stats' : 'Clear log';
+  if (stats) renderModelStats();
+}
+function renderModelStats() {
+  const panel = $('modelStats'), s = sessionStats, latest = s.calls[0];
+  if (!latest) {
+    panel.replaceChildren(activityNode('div', 'empty', 'Token counts and speed will appear after your first model response.'));
+    return;
+  }
+  const fmt = n => n == null ? '\u2014' : Number(n).toLocaleString();
+  const seconds = ms => (ms / 1000).toFixed(2) + 's';
+  const totals = activityNode('div', 'model-totals', '');
+  const input = s.missingInput === s.count ? null : s.input;
+  for (const [title, value] of [
+    ['Generated tokens', (s.estimated ? '~' : '') + fmt(s.output)],
+    ['Input tokens', fmt(input)],
+    ['Decode speed', s.decodeSeconds ? (s.measuredTokens / s.decodeSeconds).toFixed(1) + ' tok/s' : fmt(null)],
+    ['Model calls', fmt(s.count)]
+  ]) {
+    const cell = activityNode('div', '', title);
+    cell.append(activityNode('strong', '', value));
+    totals.append(cell);
+  }
+  const note = ['Each tool round can add a model call. Speed uses timed generation only.'];
+  if (s.estimated) note.push('~ marks estimated output.');
+  if (s.missingInput) note.push('Input totals include reported counts only.');
+  panel.replaceChildren(totals, activityNode('p', 'stats-note', note.join(' ')));
+  if (latest.context > 0 && latest.prompt != null) {
+    const used = Number(latest.prompt) + latest.output;
+    const bar = activityNode('progress', 'context-meter', '');
+    bar.max = latest.context;
+    bar.value = used;
+    bar.setAttribute('aria-label', 'Context used on latest call');
+    panel.append(activityNode('div', 'stats-context', 'Latest context  ·  ' + latest.model + '  ·  ' +
+      (latest.estimated ? '~' : '') + fmt(used) + ' / ' + fmt(latest.context) + ' tokens'), bar);
+  }
+  const list = activityNode('div', 'call-list', '');
+  const line = (...values) => {
+    const row = activityNode('div', 'call-line', '');
+    row.append(...values.map(v => activityNode('span', '', v)));
+    return row;
+  };
+  list.append(line('Recent calls', 'Input', 'Output', 'Tok/s', 'Total'));
+  for (const call of s.calls) {
+    const row = line(call.model, fmt(call.input), (call.estimated ? '~' : '') + fmt(call.output),
+      call.speed ? call.speed.toFixed(1) : fmt(null), call.elapsed ? seconds(call.elapsed * 1000) : fmt(null));
+    const details = [call.time];
+    if (call.cached != null) details.push(fmt(call.cached) + ' cached');
+    if (call.reading != null) details.push(seconds(call.reading) + ' reading');
+    if (call.decoding != null) details.push(seconds(call.decoding) + ' generating');
+    row.append(activityNode('small', '', details.join('  ·  ')));
+    list.append(row);
+  }
+  panel.append(list);
+}
 function addActivity(text) {
   activity.unshift({ text, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
   activity = activity.slice(0, 80);
@@ -905,7 +996,12 @@ function renderActivity() {
     const row = document.createElement('div'); row.className = 'activityitem';
     const time = document.createElement('time'); time.textContent = item.time;
     const label = document.createElement('span'); label.textContent = item.text;
-    row.append(time, label); return row;
+    const kind = /failed|could not|denied|blocked/i.test(item.text) ? 'Issue'
+      : /^(Completed:|Tool|Full access running|Waiting for your approval)/.test(item.text) ? 'Tool'
+      : /^(Reply received|Finished)/.test(item.text) ? 'Done'
+      : item.text.startsWith('Sending') ? 'Request' : 'Session';
+    row.append(time, activityNode('b', 'event-kind' + (kind === 'Issue' ? ' issue' : ''), kind), label);
+    return row;
   }));
 }
 function isShellTool(name) { return name === 'run_terminal' || name === 'run_shell'; }
@@ -1380,7 +1476,7 @@ rules.push("When the request is vague or points at something it does not describ
       throw error;
     }
     if (generation !== conversationGeneration) return;
-    if (response.stats) recordTurnStats(response.stats, response.content);
+    recordTurnStats(response.stats, response.content, turnModel);
     const noProgress = (roundsWithoutProgress >= 3 || rounds >= (needsWebLookup ? 12 : 40)) && response.tool_calls?.length;
     if (!response.tool_calls?.length || noProgress) {
       if (needsWebLookup && !hasSearchResults) {
@@ -1412,6 +1508,7 @@ rules.push("When the request is vague or points at something it does not describ
       if (noProgress && hasSuccessfulTool) {
         try {
           const last = await invoke('agent_chat', { endpoint: modelEndpoint, model: turnModel, messages: await recentAgentContext(turnStart, 'No more tool calls are available. Answer the user now in plain text, using only the evidence already retrieved in this conversation. Say clearly what you could not confirm.', generation), generation: currentGenerationPayload(), turnId: generation, excludedTools: ['*'], requireTool: false });
+          if (generation === conversationGeneration) recordTurnStats(last.stats, last.content, turnModel);
           finalText = String(last?.content || '').trim();
         } catch { finalText = ''; }
         if (generation !== conversationGeneration) return;
@@ -2011,6 +2108,7 @@ const midTurnPrefix = "The user sent this while you were working. Finish the cur
       summary.textContent = `${formatDuration(seconds)} · Performance`;
       const metrics = document.createElement('div');
       const full = turnStatsLabel(seconds); metrics.textContent = full.split(' \u00b7 ').slice(0, 2).join(' \u00b7 '); meta.title = full;
+      addActivity('Finished \u00b7 ' + full);
       meta.append(summary, metrics);
       const statsHost = [...document.querySelectorAll('#messages .msg.assistant')].pop() || placeholder; (statsHost.querySelector('.msg-actions') || statsHost).append(meta);
     }
@@ -2079,7 +2177,7 @@ function wipeHistory() {
 }
 function confirmWipeHistory() {
   $('wipeHistoryDialog').close();
-  cancelConversationWork(); releasePendingApproval(); chats = []; currentChatId = null; messages = []; incognitoChat = false; activity = [];
+  cancelConversationWork(); releasePendingApproval(); chats = []; currentChatId = null; messages = []; incognitoChat = false; activity = []; sessionStats = emptySessionStats(); renderModelStats();
   try { localStorage.removeItem(HISTORY_KEY); } catch { /* The in-memory conversation is still cleared. */ }
   $('messages').replaceChildren(); $('prompt').value = ''; renderActivity(); renderHistory(); updateIncognitoUi(); navigate('chat'); toast('Chat history and current conversation cleared');
 }
@@ -2146,6 +2244,9 @@ document.addEventListener('click', (event) => {
     case 'toggle-memory': $('memoryEnabled').setAttribute('aria-checked', String($('memoryEnabled').getAttribute('aria-checked') !== 'true')); break;
     case 'delete-skill': { const [gone] = learning.skills.splice(Number(element.dataset.skillDelete), 1); if (gone && starterByName(gone.name) && !learning.removed.includes(gone.name)) learning.removed.push(gone.name); renderSkills(); persistLearning(); break; }
     case 'restore-skills': restoreStarterSkills(); break;
+    case 'show-actions': showActivityView(false); break;
+    case 'show-stats': showActivityView(true); break;
+    case 'reset-stats': sessionStats = emptySessionStats(); renderModelStats(); toast('Model stats reset'); break;
     case 'clear-activity': activity = []; renderActivity(); toast('Activity cleared'); break;
     case 'toggle-desktop-control': if (desktopEnabled) stopDesktopControl(); else activateDesktopControl(); closeAccessMenu(); break;
     case 'clear-background': backgroundData = ''; backgroundLuminance = null; applyBackground(); persistPrefs(); $('backgroundFile').value = ''; break;
