@@ -39,7 +39,7 @@ Windows may list an older Local Orbit installation separately from Orbit. Keep a
 
 ## Build from source
 
-Install the Rust toolchain and the [Tauri prerequisites for Windows](https://v2.tauri.app/start/prerequisites/). The frontend is plain HTML, CSS, and JavaScript. On Windows, the build uses PowerShell 7 to stage the pinned REA and Node.js runtime in the installer. End users do not need a separate Node.js installation.
+Install the Rust toolchain and the [Tauri prerequisites for Windows](https://v2.tauri.app/start/prerequisites/). The frontend is plain HTML, CSS, and JavaScript. On Windows, the build uses PowerShell 7 to stage the pinned REA and Node.js runtime in the installer. The Windows MSI also includes the CPython 3.14.11 embeddable distribution. Orbit adds bundled python and node to its terminal sessions without changing the system PATH. Standard-library scripts need no separate interpreter installation. Project dependencies, pip, npm and a model endpoint are separate.
 
 ```powershell
 cargo install tauri-cli --version "^2"

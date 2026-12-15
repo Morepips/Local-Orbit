@@ -49,3 +49,17 @@ try {
     Pop-Location
     $env:npm_config_cache = $oldCache
 }
+
+# Ship the standard library with the MSI. Keep licensing files alongside Python.
+$pythonZip = Join-Path $cache 'python-3.14.11-embed-amd64.zip'
+if (!(Test-Path -LiteralPath $pythonZip)) {
+    Invoke-WebRequest 'https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip' -OutFile $pythonZip -TimeoutSec 120
+}
+if ((Get-FileHash -LiteralPath $pythonZip -Algorithm SHA256).Hash -ne '52B9775FE08EB7344068FB2EA161482CD78FDCCBBE921603271CD60AAAEC5964') {
+    throw 'Python archive checksum mismatch'
+}
+$pythonDir = Join-Path $runtime 'python'
+Expand-Archive -LiteralPath $pythonZip -DestinationPath $pythonDir -Force
+# Normal CLI path handling allows sibling imports in project scripts.
+Rename-Item -LiteralPath (Join-Path $pythonDir 'python314._pth') -NewName 'python314._pth.example' -Force
+& (Join-Path $pythonDir 'python.exe') -c 'import unittest, heapq, json'

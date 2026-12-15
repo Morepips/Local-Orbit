@@ -4,6 +4,9 @@ fn main() {
     let runtime = Path::new("resources/rea-runtime");
     let required = [
         runtime.join("node.exe"),
+        runtime.join("python/python.exe"),
+        runtime.join("python/python314.zip"),
+        runtime.join("python/LICENSE.txt"),
         runtime.join("node_modules/rea-agents/scripts/rea.mjs"),
     ];
     let windows_release = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

@@ -3597,6 +3597,26 @@ fn read_capped<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Ve
     })
 }
 
+#[cfg(windows)]
+static TERMINAL_RUNTIME: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+#[cfg(windows)]
+fn orbit_powershell() -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    if let Some(runtime) = TERMINAL_RUNTIME.get() {
+        // Only the child shell inherits these paths. Prefer existing project tools
+        // over the fallback, but avoid opening the Microsoft Store alias.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs: Vec<_> = std::env::split_paths(&path).collect();
+        let at = dirs.iter().position(|p| p.ends_with("Microsoft/WindowsApps")).unwrap_or(dirs.len());
+        dirs.splice(at..at, [runtime.clone(), runtime.join("python")]);
+        if let Ok(value) = std::env::join_paths(dirs) {
+            cmd.env("PATH", value);
+        }
+    }
+    cmd
+}
+
 fn run_terminal_command(root: &Path, command: &str, state: &AgentState) -> Result<String, String> {
     if command.trim().is_empty() || command.len() > 4000 {
         return Err("Enter a terminal command under 4,000 characters.".into());
@@ -3608,7 +3628,7 @@ fn run_terminal_command(root: &Path, command: &str, state: &AgentState) -> Resul
         command
     );
     #[cfg(windows)]
-    let mut child = Command::new("powershell.exe")
+    let mut child = orbit_powershell()
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -4190,6 +4210,13 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            #[cfg(windows)]
+            {
+                let runtime = app.path().resource_dir()?.join("rea-runtime");
+                if runtime.join("node.exe").is_file() {
+                    let _ = TERMINAL_RUNTIME.set(runtime);
+                }
+            }
             if let Some(main_window) = app.get_webview_window("main") {
                 set_orbit_window_icon(&main_window)?;
             }

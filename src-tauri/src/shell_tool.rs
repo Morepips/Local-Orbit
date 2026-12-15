@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::thread;
@@ -125,7 +125,10 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 fn spawn() -> Result<Shell, String> {
-    let mut command = Command::new("powershell.exe");
+    #[cfg(windows)]
+    let mut command = crate::orbit_powershell();
+    #[cfg(not(windows))]
+    let mut command = std::process::Command::new("powershell.exe");
     command
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"])
         .stdin(Stdio::piped())
