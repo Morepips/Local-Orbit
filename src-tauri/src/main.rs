@@ -7,6 +7,7 @@ mod harness_core;
 #[cfg(windows)]
 mod rea;
 mod harness_tools;
+mod play_song;
 mod window_tools; mod multi_edit; mod watch_tool;
 
 use base64::Engine as _;
