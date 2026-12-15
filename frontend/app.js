@@ -1510,7 +1510,7 @@ rules.push("When the request is vague or points at something it does not describ
   let modelFormatRetried = false;
   let requireTool = false;
   let retryMessage = '';
-  let roundsWithoutProgress = 0;
+  let roundsWithoutProgress = 0; let readOnlyStreak = 0;
   let rounds = 0;
   const failedCalls = new Set();
   const lastObservations = new Map(); const seenObservations = new Set();
@@ -1619,7 +1619,7 @@ rules.push("When the request is vague or points at something it does not describ
     }
     hasToolActivity = true;
     rounds += 1;
-    let madeProgress = false;
+    let madeProgress = false; let nonReadRound = false;
     let terminalFailed = false;
     let screenContext;
     messages.push(response.message);
@@ -1698,7 +1698,7 @@ rules.push("When the request is vague or points at something it does not describ
       if (previousToolSucceeded) {
         const observation = String(decision.result);
         const readOnly = ['read_file', 'list_files', 'find_files', 'search_web', 'read_public_page', 'get_weather', 'inspect_desktop', 'list_elements', 'wait_for_window', 'glob_files', 'grep_files', 'git_read', 'rea_inspect', 'read_window', 'watch_chat', 'app_state'].includes(call.function.name);
-        madeProgress ||= readOnly ? (lastObservations.get(fingerprint) !== observation && !seenObservations.has(observation)) : lastObservations.get(fingerprint) !== observation; if (readOnly) seenObservations.add(observation);
+        if (!readOnly && lastObservations.get(fingerprint) !== observation) nonReadRound = true; madeProgress ||= readOnly ? (lastObservations.get(fingerprint) !== observation && !seenObservations.has(observation)) : lastObservations.get(fingerprint) !== observation; if (readOnly) seenObservations.add(observation);
         lastObservations.set(fingerprint, observation);
       }
       if (call.function.name === 'search_web' && previousToolSucceeded) {
@@ -1764,7 +1764,7 @@ rules.push("When the request is vague or points at something it does not describ
 
     }
     if (screenContext) messages.push(screenContext);
-    roundsWithoutProgress = madeProgress ? 0 : roundsWithoutProgress + 1;
+    roundsWithoutProgress = madeProgress ? 0 : roundsWithoutProgress + 1; readOnlyStreak = nonReadRound || needsWebLookup ? 0 : readOnlyStreak + 1; if (readOnlyStreak >= 10) roundsWithoutProgress = Math.max(roundsWithoutProgress, 3);
     const toolStates = [...toolGroup.items.querySelectorAll('.tool-activity-status')].map((item) => item.dataset.status || item.textContent);
     const lastState = toolStates.at(-1);
     const allCompleted = toolStates.length > 0 && toolStates.every((state) => state === 'Completed');
