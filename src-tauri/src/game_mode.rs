@@ -86,16 +86,16 @@ fn file_name(exe: &str) -> String {
 
 fn supported(exe: &str) -> bool { file_name(exe).to_lowercase().contains("llama-server") }
 
-fn resolve(front: u16) -> Result<Target, String> {
+fn protected(exe: &str) -> bool { let e = exe.to_lowercase(); e.is_empty() || ["ollama", "lm studio", "lm-studio", "lmstudio", "docker", "wsl", "vmmem", "svchost", "\\windows\\"].iter().any(|s| e.contains(s)) }  fn resolve(front: u16) -> Result<Target, String> {
     let other = match find_server(front)? {
         Some(x) => {
-            if supported(&x.exe) { return Ok(Target::Llama(x)); }
+            if protected(&x.exe) { return Ok(Target::Other(file_name(&x.exe))); } if supported(&x.exe) { return Ok(Target::Llama(x)); }
             Some(file_name(&x.exe))
         }
         None => None,
     };
-    if let Some(l) = find_gpu_server()? { return Ok(Target::Llama(l)); }
-    if let Some(l) = find_llama()? { return Ok(Target::Llama(l)); }
+    if let Some(l) = find_gpu_server()? { return Ok(if protected(&l.exe) { Target::Other(file_name(&l.exe)) } else { Target::Llama(l) }); }
+    if let Some(l) = find_llama()? { if !protected(&l.exe) { return Ok(Target::Llama(l)); } }
     Ok(match other { Some(n) => Target::Other(n), None => Target::Nothing })
 }
 
@@ -141,7 +141,7 @@ fn set_blocking(base_url: String, enable: bool) -> Result<GameModeInfo, String> 
     if enable {
         let f = match target {
             Target::Llama(f) => f,
-            Target::Other(_) => return Err("Game Mode only supports llama-server for now.".into()),
+            Target::Other(_) => return Err("Orbit will not stop this server. Unload the model in its own app.".into()),
             Target::Nothing => return Err("No model server is running on this PC.".into()),
         };
         let dir = std::path::Path::new(&f.exe).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
