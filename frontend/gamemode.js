@@ -125,7 +125,7 @@
     if (busy) return;
     var a = addr();
     if (!a) { say('Connect a model first.'); return; }
-    if (!known) {
+    if (!known || (known.state !== 'off' && known.state !== 'on')) {
       busy = true; btn.classList.add('gm-busy');
       try { paint(await inv('game_mode_status', { baseUrl: a })); } catch (e) { say('Game Mode: ' + e); }
       finally { busy = false; btn.classList.remove('gm-busy'); }
@@ -134,7 +134,7 @@
     var cfg = {};
     try { cfg = (await inv('game_mode_config_get', {})) || {}; } catch (e) {}
     var has = !!(cfg.stop && cfg.start);
-    if (!has && known.state !== 'off' && known.state !== 'on') { openSetup(); return; }
+    if (!has && known.state !== 'off' && known.state !== 'on') { say(known.message + ' Right-click Game Mode for manual setup.'); return; }
     if (known.state === 'off') run(a, true);
     else if (known.state === 'on') run(a, false);
     else say(known.message);
