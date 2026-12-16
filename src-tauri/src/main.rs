@@ -2180,9 +2180,9 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
         }
         let failed = !ok || output.lines().rev().find(|l| l.trim_start().starts_with("Exit code:")).is_some_and(|l| l.trim() != "Exit code: 0");
         let kept: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
-        let skip = kept.len().saturating_sub(40);
+        let skip = kept.len().saturating_sub(300);
         let tail = kept[skip..].iter().map(|line| line.chars().take(300).collect::<String>()).collect::<Vec<_>>().join(" | ");
-        report.push(format!("[{} of {total}] {}", i + 1, last_chars(&tail, 1200)));
+        report.push(format!("[{} of {total}] {}", i + 1, last_chars(&tail, 10000)));
         if failed && i + 1 < total {
             report.push(format!("Stopped after a failure. {} later command(s) did not run.", total - i - 1));
             break;

@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -132,7 +132,7 @@ try {
           $card = @()
           foreach ($b in $w.FindAll($TS::Descendants, $playCond)) {
             $r = $b.Current.BoundingRectangle
-            if ($r.Top -ge $barTop -or $r.Top -lt 180 -or $r.Left -ge $panelLeft) { continue }
+            if ($r.Top -ge $barTop -or $r.Top -lt ($w.Current.BoundingRectangle.Top + 100) -or $r.Left -ge $panelLeft) { continue }
             $card += $b
           }
           if ($card.Count -gt 0) {
