@@ -326,69 +326,100 @@ impl Regex {
 
 /// Matches `*` (not across /), `**` (across folders) and `?` against a relative path using / separators.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
-    fn go(p: &[char], t: &[char]) -> bool {
-        match p.split_first() {
-            None => t.is_empty(),
-            Some(('*', rest)) if rest.first() == Some(&'*') => {
-                let rest = &rest[1..];
-                let rest = if rest.first() == Some(&'/') { &rest[1..] } else { rest };
-                (0..=t.len()).any(|i| go(rest, &t[i..]))
+    // One row of the wildcard match table. Multiple wildcards never recurse.
+    let path: Vec<char> = path.replace('\\', "/").chars().collect();
+    let mut matched = vec![false; path.len() + 1];
+    matched[0] = true;
+    let normalized = pattern.replace('\\', "/");
+    let mut pattern = normalized.chars().peekable();
+    while let Some(token) = pattern.next() {
+        if token == '*' {
+            let recursive = pattern.next_if_eq(&'*').is_some();
+            if recursive { pattern.next_if_eq(&'/'); }
+            for i in 1..matched.len() {
+                matched[i] = matched[i] || (matched[i-1] && (recursive || path[i-1] != '/'));
             }
-            Some(('*', rest)) => (0..=t.len()).any(|i| go(rest, &t[i..]) && !t[..i].contains(&'/')),
-            Some(('?', rest)) => !t.is_empty() && t[0] != '/' && go(rest, &t[1..]),
-            Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
+        } else {
+            for i in (1..matched.len()).rev() {
+                matched[i] = matched[i-1] && if token == '?' { path[i-1] != '/' } else { path[i-1] == token };
+            }
+            matched[0] = false;
         }
     }
-    let p: Vec<char> = pattern.replace('\\', "/").chars().collect();
-    let t: Vec<char> = path.replace('\\', "/").chars().collect();
-    go(&p, &t)
+    matched[path.len()]
 }
 
-const SKIP_DIRS: [&str; 6] = [".git", "node_modules", "target", ".venv", "__pycache__", "dist"];
-
-fn walk(root: &Path, limit: usize) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries.into_iter().rev() {
-            let p = e.path();
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_symlink() { continue; }
-            if ft.is_dir() {
-                if !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()) { stack.push(p); }
-            } else { out.push(p); if out.len() >= limit * 20 { return out; } }
+// Visit paths in stable order, stopping as soon as enough actual matches are found.
+fn visit_files(
+    root: &Path, check: &dyn Fn() -> Result<(), String>,
+    mut visit: impl FnMut(&Path) -> bool,
+) -> Result<bool, String> {
+    let mut stack = vec![(root.to_path_buf(), true)];
+    let mut remaining = 50_000usize;
+    let start = std::time::Instant::now();
+    let mut partial = false;
+    while let Some((path, directory)) = stack.pop() {
+        check()?;
+        if start.elapsed().as_secs() >= 8 { return Ok(true); }
+        if !directory {
+            if visit(&path) { break; }
+            continue;
         }
+        let Ok(entries) = fs::read_dir(&path) else { partial = true; continue };
+        let base = stack.len();
+        for entry in entries {
+            if remaining == 0 { partial = true; break; }
+            remaining -= 1;
+            if remaining % 128 == 0 { check()?; }
+            let Ok(entry) = entry else { partial = true; continue };
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_symlink() || !(kind.is_dir() || kind.is_file()) { continue; }
+            if crate::tools::skip_discovery(&entry.file_name().to_string_lossy(), kind.is_dir()) { continue; }
+            stack.push((entry.path(), kind.is_dir()));
+        }
+        stack[base..].sort_unstable_by(|a,b| b.0.cmp(&a.0));
     }
-    out.sort();
-    out
+    Ok(partial)
 }
 
 fn rel(root: &Path, p: &Path) -> String { p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/") }
 
-pub fn glob_files(root: &Path, pattern: &str, limit: usize) -> String {
-    let hits: Vec<String> = walk(root, limit).iter().map(|p| rel(root, p)).filter(|r| glob_match(pattern, r)).take(limit).collect();
-    if hits.is_empty() { "No files match.".into() } else { hits.join("\n") }
+pub fn glob_files(root: &Path, pattern: &str, limit: usize, check: &dyn Fn() -> Result<(), String>) -> Result<String, String> {
+    if pattern.len() > 1024 { return Err("Use a shorter file pattern.".into()); }
+    let mut hits = Vec::new();
+    let partial = visit_files(root, check, |p| {
+        let r = rel(root, p);
+        if glob_match(pattern, &r) { hits.push(r); }
+        hits.len() >= limit
+    })?;
+    if hits.len() >= limit { hits.push(format!("(stopped at {limit} matches)")); }
+    else if partial { hits.push("(partial search; narrow the folder)".into()); }
+    Ok(if hits.is_empty() { "No files match.".into() } else { hits.join("\n") })
 }
 
-pub fn grep_files(root: &Path, pattern: &str, file_glob: Option<&str>, ignore_case: bool, limit: usize) -> Result<String, String> {
+pub fn grep_files(root: &Path, pattern: &str, file_glob: Option<&str>, ignore_case: bool, limit: usize,
+                  check: &dyn Fn() -> Result<(), String>) -> Result<String, String> {
     let re = Regex::new(pattern, ignore_case)?;
+    if file_glob.is_some_and(|g| g.len() > 1024) { return Err("Use a shorter file pattern.".into()); }
+    let nested = file_glob.map(|g| format!("**/{g}"));
     let mut out = Vec::new();
-    for p in walk(root, limit) {
-        let r = rel(root, &p);
-        if let Some(g) = file_glob { if !glob_match(g, &r) && !glob_match(&format!("**/{g}"), &r) { continue; } }
-        let Ok(meta) = fs::metadata(&p) else { continue };
-        if meta.len() > 1024 * 1024 { continue; }
-        let Ok(text) = fs::read_to_string(&p) else { continue };
+    let partial = visit_files(root, check, |p| {
+        let r = rel(root, p);
+        if let Some((g, deep)) = file_glob.zip(nested.as_deref()) {
+            if !glob_match(g, &r) && !glob_match(deep, &r) { return false; }
+        }
+        if !fs::metadata(p).is_ok_and(|m| m.len() <= 1024 * 1024) { return false; }
+        let Ok(text) = fs::read_to_string(p) else { return false };
         for (i, line) in text.lines().enumerate() {
             if re.is_match(line) {
                 out.push(format!("{}:{}: {}", r, i + 1, line.trim().chars().take(200).collect::<String>()));
-                if out.len() >= limit { out.push(format!("(stopped at {limit} matches)")); return Ok(out.join("\n")); }
+                if out.len() >= limit { return true; }
             }
         }
-    }
+        false
+    })?;
+    if out.len() >= limit { out.push(format!("(stopped at {limit} matches)")); }
+    else if partial { out.push("(partial search; narrow the folder)".into()); }
     Ok(if out.is_empty() { "No matches.".into() } else { out.join("\n") })
 }
 
@@ -437,7 +468,7 @@ impl Jobs {
         let out_path = self.dir.join(format!("job-{id}.log"));
         let log = fs::File::create(&out_path).map_err(|e| format!("Could not create the job log: {e}"))?;
         let err_log = log.try_clone().map_err(|e| format!("Could not create the job log: {e}"))?;
-        let mut cmd = Command::new(program);
+        let mut cmd = crate::bundled_command(program);
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(err_log));
         if let Some(c) = cwd { cmd.current_dir(c); }
         #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
@@ -514,18 +545,26 @@ pub fn git_args_allowed(args: &[String]) -> Result<(), String> {
         let l = a.to_lowercase();
         if l.starts_with("--output") || l == "-c" || l.starts_with("--exec") || l.starts_with("--ext-diff") || l.starts_with("--upload-pack") || l.starts_with("--textconv") { return Err(format!("git option {a} is not allowed.")); }
     }
-    if sub == "branch" && args[1..].iter().any(|a| !a.starts_with('-') || matches!(a.as_str(), "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy" | "-f" | "--force")) {
+    if sub == "branch" && args[1..].iter().any(|a| !matches!(a.as_str(),
+        "-a" | "-r" | "-v" | "-vv" | "--list" | "--all" | "--remotes" | "--show-current")) {
         return Err("git branch is limited to listing (-a, -r, -v, --show-current).".into());
     }
     Ok(())
 }
 pub fn git_available() -> bool {
-    let mut c = Command::new("git"); c.arg("--version"); run_capture(c, None).is_ok()
+    let mut c = crate::bundled_command("git"); c.arg("--version"); run_capture(c, None).is_ok()
 }
 pub fn git_run(repo: &Path, args: &[String]) -> Result<String, String> {
     git_args_allowed(args)?;
-    let mut c = Command::new("git");
-    c.arg("-C").arg(repo).arg("--no-pager").args(args);
+    let mut c = crate::bundled_command("git");
+    c.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_EXTERNAL_DIFF").arg("-C").arg(repo)
+        .args(["--no-pager", "-c", "core.fsmonitor=false", "-c", "color.ui=false"])
+        .arg(&args[0]);
+    if matches!(args[0].as_str(), "diff" | "show" | "log") {
+        c.args(["--no-ext-diff", "--no-textconv"]);
+    }
+    c.args(&args[1..]);
     run_capture(c, None).map(|s| { let t: String = s.chars().take(12_000).collect(); if t.is_empty() { "(no output)".into() } else { t } })
 }
 
@@ -595,6 +634,8 @@ mod tests {
         assert!(t("\\d\\d:\\d\\d", "at 12:30"));
     }
     #[test] fn glob_cases() {
+        assert!(!glob_match(&("*a".repeat(100) + "b"), &"a".repeat(200)));
+        assert!(glob_match("**/*.rs", "src/é.rs"));
         assert!(glob_match("*.rs", "main.rs") && !glob_match("*.rs", "src/main.rs"));
         assert!(glob_match("**/*.rs", "src/main.rs") && glob_match("**/*.rs", "main.rs"));
         assert!(glob_match("src/**", "src/a/b.txt"));
@@ -610,16 +651,34 @@ mod tests {
         fs::write(d.join("src/c.txt"), "TODO in text\n").unwrap();
         fs::write(d.join("node_modules/x/skip.rs"), "fn alpha() {}\n").unwrap();
         fs::write(d.join("bin.dat"), [0xff, 0xfe, 0x00]).unwrap();
-        let all = glob_files(&d, "**/*.rs", 50);
+        let all = glob_files(&d, "**/*.rs", 50, &|| Ok(())).unwrap();
         assert_eq!(all, "src/a.rs\nsrc/deep/b.rs");
-        let g = grep_files(&d, "fn \\w+\\(\\)", Some("*.rs"), false, 50).unwrap();
+        let g = grep_files(&d, "fn \\w+\\(\\)", Some("*.rs"), false, 50, &|| Ok(())).unwrap();
         assert_eq!(g, "src/a.rs:1: fn alpha() {}\nsrc/deep/b.rs:1: fn beta() {}");
-        let t = grep_files(&d, "todo", None, true, 50).unwrap();
+        let t = grep_files(&d, "todo", None, true, 50, &|| Ok(())).unwrap();
         assert!(t.contains("src/a.rs:2") && t.contains("src/c.txt:1"));
-        assert_eq!(grep_files(&d, "nothing-here", None, false, 5).unwrap(), "No matches.");
-        let lim = grep_files(&d, "TODO", None, false, 1).unwrap();
+        assert_eq!(grep_files(&d, "nothing-here", None, false, 5, &|| Ok(())).unwrap(), "No matches.");
+        let lim = grep_files(&d, "TODO", None, false, 1, &|| Ok(())).unwrap();
         assert!(lim.contains("stopped at 1"));
-        assert!(grep_files(&d, "(", None, false, 5).is_err());
+        assert!(grep_files(&d, "(", None, false, 5, &|| Ok(())).is_err());
+    }
+    #[test]
+    fn search_stops_on_results_and_respects_privacy_and_cancellation() {
+        let d = tmp("discovery");
+        fs::create_dir_all(d.join(".SSH")).unwrap();
+        for f in [".env", ".env.production", "signing.pem", ".SSH/config", ".npmrc"] {
+            fs::write(d.join(f), "private_marker").unwrap();
+        }
+        for i in 0..45 { fs::write(d.join(format!("a{i}.txt")), "other").unwrap(); }
+        fs::write(d.join("z.rs"), "needle").unwrap();
+        let ok = || Ok(());
+        assert_eq!(grep_files(&d, "private_marker", None, false, 10, &ok).unwrap(), "No matches.");
+        assert!(grep_files(&d, "needle", None, false, 1, &ok).unwrap().contains("z.rs:1"));
+        assert!(glob_files(&d, "*.rs", 1, &ok).unwrap().contains("z.rs"));
+        assert!(glob_files(&d, "*", 1, &|| Err("Stopped".into())).is_err());
+        let visits = std::cell::Cell::new(0);
+        visit_files(&d, &ok, |_| { visits.set(visits.get()+1); true }).unwrap();
+        assert_eq!(visits.get(), 1);
     }
     #[test] fn planner_flow() {
         let p = Planner::new();
@@ -652,6 +711,7 @@ mod tests {
         let a = |v: &[&str]| git_args_allowed(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert!(a(&["status", "-sb"]).is_ok() && a(&["log", "--oneline", "-5"]).is_ok() && a(&["branch", "-a"]).is_ok());
         assert!(a(&["push"]).is_err() && a(&["commit", "-m", "x"]).is_err() && a(&["reset", "--hard"]).is_err());
+        assert!(a(&["branch", "--unset-upstream"]).is_err());
         assert!(a(&["branch", "newbranch"]).is_err() && a(&["branch", "-D", "x"]).is_err());
         assert!(a(&["diff", "--output=x"]).is_err() && a(&["log", "-c", "core.pager=sh"]).is_err());
         assert!(a(&[]).is_err());

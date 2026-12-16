@@ -36,3 +36,10 @@ This early build compiles, but has not received an independent security review. 
 - The app does not provide OS-level isolation. An enabled mouse action can affect any visible application, and a local model endpoint may be exposed by other software on the computer.
 - Add cloud providers only after putting credentials in the operating system credential store and clearly disclosing where prompts go.
 
+
+
+### Discovery and task boundaries
+
+Recursive file search skips common credential stores and private key filenames. This reduces accidental exposure during broad searches. Direct reads, shell commands and files with unexpected names can still expose sensitive data. Check the requested path and arguments in Ask mode. Use a trusted local model and review changes before sharing.
+
+The ten-read limit and command classification control repeated work. They do not authorize commands or restrict operating system privileges. The relay tool can execute text from another window. Use it only with trusted content and review commands before execution.

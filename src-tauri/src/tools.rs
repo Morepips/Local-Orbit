@@ -11,7 +11,20 @@ const MAX_ENTRIES: usize = 20_000;
 const MAX_DEPTH: usize = 8;
 const MAX_SEARCHED_FILE_BYTES: u64 = 512 * 1024;
 const SEARCH_TIME_LIMIT: Duration = Duration::from_secs(8);
-const SKIPPED_FOLDERS: [&str; 4] = ["node_modules", "target", "appdata", "$recycle.bin"];
+// Broad discovery should not pull credential stores or generated trees into model context.
+pub fn skip_discovery(name: &str, directory: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let n = lower.as_str();
+    if directory {
+        return matches!(n, ".git" | ".hg" | ".svn" | ".ssh" | ".aws" | ".azure" | ".gnupg" |
+            ".kube" | "node_modules" | "target" | ".venv" | "__pycache__" | "dist" |
+            "appdata" | "$recycle.bin" | "target-dev" | ".next" | ".cache");
+    }
+    matches!(n, ".env" | ".npmrc" | ".pypirc" | ".netrc" | "_netrc" | "id_rsa" |
+        "id_ed25519" | "id_ecdsa" | "credentials.json" | "secrets.json" | ".git-credentials")
+        || (n.starts_with(".env.") && !matches!(n, ".env.example" | ".env.sample" | ".env.template"))
+        || [".pem", ".key", ".pfx", ".p12", ".ppk"].iter().any(|ext| n.ends_with(ext))
+}
 
 /// Replace one exact piece of text. It must occur exactly once, so a vague
 /// request can never change the wrong place.
@@ -53,6 +66,7 @@ pub fn find_files(
     let mut matches = Vec::new();
     let mut seen = 0;
     let mut stopped_early = false;
+    let mut folded = String::new();
     let mut next = 0;
     // Breadth first, so files near the starting folder are found first.
     'search: while next < pending.len() {
@@ -72,9 +86,10 @@ pub fn find_files(
                 continue;
             }
             let file_name = entry.file_name().to_string_lossy().to_lowercase();
+            if skip_discovery(&file_name, kind.is_dir()) { continue; }
             let path = entry.path();
             if kind.is_dir() {
-                if file_name.starts_with('.') || SKIPPED_FOLDERS.contains(&file_name.as_str()) {
+                if file_name.starts_with('.') {
                     continue;
                 }
                 if depth < MAX_DEPTH {
@@ -98,7 +113,7 @@ pub fn find_files(
             if let Some((number, line)) = content
                 .lines()
                 .enumerate()
-                .find(|(_, line)| line.to_lowercase().contains(wanted))
+                .find(|(_, line)| contains_folded(line, wanted, &mut folded))
             {
                 let snippet: String = line.trim().chars().take(160).collect();
                 matches.push(format!("{}:{}: {snippet}", display_path(&path), number + 1));
@@ -110,6 +125,20 @@ pub fn find_files(
         output.push_str("\n[search stopped at its limit; use a narrower folder for complete results]");
     }
     Ok(output)
+}
+
+// Reuse one buffer across ASCII lines. Preserve Unicode lowercase semantics.
+fn contains_folded(line: &str, wanted: &str, folded: &mut String) -> bool {
+    if !line.is_ascii() {
+        return line.to_lowercase().contains(wanted);
+    }
+    if !line.bytes().any(|b| b.is_ascii_uppercase()) {
+        return line.contains(wanted);
+    }
+    folded.clear();
+    folded.push_str(line);
+    folded.make_ascii_lowercase();
+    folded.contains(wanted)
 }
 
 fn display_path(path: &Path) -> String {
@@ -230,6 +259,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_matches_reference_across_reused_lines() {
+        let mut buf = String::new();
+        for line in ["ORBIT file", "A", "", "orbit", "ÉCOLE", "ΟΣ", "你", "long Line"] {
+            for query in ["orbit", "a", "é", "ος", "你", "line", "file"] {
+                assert_eq!(contains_folded(line, query, &mut buf), line.to_lowercase().contains(query));
+            }
+        }
+    }
+
+    #[test]
     fn edit_changes_only_a_unique_match() {
         assert_eq!(replace_once("a b c", "b", "x").unwrap(), "a x c");
         assert!(replace_once("a b b", "b", "x").is_err());
@@ -288,9 +327,10 @@ mod tests {
         fs::create_dir_all(root.join("notes")).unwrap();
         fs::write(root.join("notes/todo.txt"), "first\nBuy Milk\n").unwrap();
         fs::write(root.join("node_modules/todo.txt"), "milk").unwrap();
+        fs::write(root.join(".env.local"), "milk").unwrap();
         let by_text = find_files(&root, None, Some("milk"), &|| Ok(())).unwrap();
         assert!(by_text.contains(":2: Buy Milk"));
-        assert!(!by_text.contains("node_modules"));
+        assert!(!by_text.contains("node_modules") && !by_text.contains(".env.local"));
         assert!(find_files(&root, Some("todo"), None, &|| Ok(())).unwrap().ends_with("todo.txt"));
         assert!(find_files(&root, None, None, &|| Ok(())).is_err());
         assert!(find_files(&root, Some("todo"), None, &|| Err("Stopped".into())).is_err());

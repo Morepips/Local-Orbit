@@ -100,8 +100,8 @@ async fn fetch(place: String, fahrenheit: bool) -> Result<String, String> {
 /// contacted; the model supplies just a place name, which is URL-encoded, never spliced.
 pub fn lookup(place: &str, fahrenheit: bool, check_running: impl Fn() -> Result<(), String>) -> Result<String, String> {
     let place = place.trim().to_string();
-    if place.is_empty() || place.chars().count() > 100 {
-        return Err("Provide a place name of 1 to 100 characters.".into());
+    if place.is_empty() || place.chars().count() > 100 || matches!(place.to_lowercase().as_str(), "none" | "null" | "undefined" | "nil" | "n/a" | "unknown" | "here" | "my location" | "current location") {
+        return Err("No place name was given. Ask the user which city they mean; do not guess.".into());
     }
     check_running()?;
     let out = std::thread::spawn(move || tauri::async_runtime::block_on(fetch(place, fahrenheit)))
@@ -120,6 +120,13 @@ mod tests {
         assert_eq!(code_text(61), "Rain");
         assert_eq!(code_text(81), "Rain showers");
         assert_eq!(code_text(-1), "Unknown");
+    }
+
+    #[test]
+    fn rejects_null_like_places() {
+        assert!(lookup("None", true, || Ok(())).is_err());
+        assert!(lookup("  null ", true, || Ok(())).is_err());
+        assert!(lookup("", true, || Ok(())).is_err());
     }
 
     #[test]

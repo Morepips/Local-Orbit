@@ -61,5 +61,17 @@ if ((Get-FileHash -LiteralPath $pythonZip -Algorithm SHA256).Hash -ne '52B9775FE
 $pythonDir = Join-Path $runtime 'python'
 Expand-Archive -LiteralPath $pythonZip -DestinationPath $pythonDir -Force
 # Normal CLI path handling allows sibling imports in project scripts.
-Rename-Item -LiteralPath (Join-Path $pythonDir 'python314._pth') -NewName 'python314._pth.example' -Force
+Remove-Item -LiteralPath (Join-Path $pythonDir 'python314._pth') -Force
 & (Join-Path $pythonDir 'python.exe') -c 'import unittest, heapq, json'
+
+# Portable Git for the read-only Git tool and child shells on Windows x64.
+$gitZip = Join-Path $cache 'MinGit-2.56.1.2-64-bit.zip'
+if (!(Test-Path -LiteralPath $gitZip)) {
+    Invoke-WebRequest "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip" -OutFile $gitZip -TimeoutSec 180
+}
+if ((Get-FileHash -LiteralPath $gitZip -Algorithm SHA256).Hash -ne 'e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28') {
+    throw 'MinGit archive checksum mismatch'
+}
+$gitDir = Join-Path $runtime 'mingit'
+Expand-Archive -LiteralPath $gitZip -DestinationPath $gitDir -Force
+& (Join-Path $gitDir 'cmd/git.exe') --version

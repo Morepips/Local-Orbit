@@ -4,6 +4,8 @@ fn main() {
     let runtime = Path::new("resources/rea-runtime");
     let required = [
         runtime.join("node.exe"),
+        runtime.join("mingit/cmd/git.exe"),
+        runtime.join("mingit/LICENSE.txt"),
         runtime.join("python/python.exe"),
         runtime.join("python/python314.zip"),
         runtime.join("python/LICENSE.txt"),

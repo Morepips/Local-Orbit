@@ -7,7 +7,7 @@ mod harness_core;
 #[cfg(windows)]
 mod rea;
 mod harness_tools;
-mod play_song;
+mod play_song; mod game_mode;
 mod window_tools; mod multi_edit; mod watch_tool;
 
 use base64::Engine as _;
@@ -1247,7 +1247,6 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
     *latest = None;
     drop(latest);
     require_computer_control(state)?;
-    show_pointer_feedback(app, state, x, y, "target");
     #[cfg(windows)]
     move_visible_cursor(app, state, x, y)?;
     #[cfg(not(windows))]
@@ -1257,9 +1256,13 @@ fn perform_mouse_action(name: &str, args: &Value, state: &AgentState, app: &AppH
     if name == "click_mouse" {
         #[cfg(windows)]
         {
-            // Put the pointer back on target in case it was nudged.
-            unsafe { SetCursorPos(x, y) }
-                .map_err(|e| format!("Windows could not move the mouse: {e}"))?;
+            // Never snap back over a user movement or click a clamped point.
+            let mut actual = POINT::default();
+            unsafe { GetCursorPos(&mut actual) }
+                .map_err(|e| format!("Could not verify the mouse position: {e}"))?;
+            if (actual.x, actual.y) != (x, y) {
+                return Err("Cursor moved off target. Click cancelled. Capture the screen again.".into());
+            }
         }
         require_computer_control(state)?;
         enigo
@@ -1334,26 +1337,46 @@ fn move_visible_cursor(app: &AppHandle, state: &AgentState, x: i32, y: i32) -> R
     } else {
         Vec::new()
     };
-    let steps: i64 = (f64::from(x - start.x).hypot(f64::from(y - start.y)) / 10.0).clamp(20.0, 100.0) as i64;
-    for step in 1..=steps {
+    // Advance by elapsed time. Slow frames are skipped instead of extending the glide.
+    let dx = f64::from(x) - f64::from(start.x);
+    let dy = f64::from(y) - f64::from(start.y);
+    let distance = dx.hypot(dy);
+    let duration = Duration::from_secs_f64((0.050 + 0.003 * distance.sqrt()).min(0.195));
+    let began = std::time::Instant::now();
+    let mut previous = (start.x, start.y);
+    loop {
         require_computer_control(state)?;
-        let interpolate = |from: i32, to: i32| {
-            (i64::from(from) + (i64::from(to) - i64::from(from)) * step / steps) as i32
-        };
-        unsafe { SetCursorPos(interpolate(start.x, x), interpolate(start.y, y)) }
-            .map_err(|e| format!("Windows could not move the mouse: {e}"))?;
-        // Windows can clamp intermediate points that land between displays.
-        let mut cursor = POINT::default();
-        unsafe { GetCursorPos(&mut cursor) }.map_err(|e| format!("Could not read the mouse position: {e}"))?;
-        for (label, origin, size) in &overlays {
-            if let Some((x, y)) = point_in_overlay((cursor.x, cursor.y), *origin, *size) {
-                let _ = app.emit("mouse-overlay:motion", json!({ "x": x, "y": y, "target": label }));
-                break;
+        let elapsed = began.elapsed();
+        if distance <= 5.0 || elapsed >= duration {
+            unsafe { SetCursorPos(x, y) }
+                .map_err(|e| format!("Windows could not move the mouse: {e}"))?;
+            break;
+        }
+        let t = elapsed.as_secs_f64() / duration.as_secs_f64();
+        let ease = t * t * (3.0 - 2.0 * t);
+        let next = (
+            (f64::from(start.x) + dx * ease).round() as i32,
+            (f64::from(start.y) + dy * ease).round() as i32,
+        );
+        if next != previous {
+            unsafe { SetCursorPos(next.0, next.1) }
+                .map_err(|e| format!("Windows could not move the mouse: {e}"))?;
+            previous = next;
+            if !overlays.is_empty() {
+                // Windows can clamp intermediate points between displays.
+                let mut cursor = POINT::default();
+                unsafe { GetCursorPos(&mut cursor) }
+                    .map_err(|e| format!("Could not read the mouse position: {e}"))?;
+                for (label, origin, size) in &overlays {
+                    if let Some((nx, ny)) = point_in_overlay((cursor.x, cursor.y), *origin, *size) {
+                        let _ = app.emit("mouse-overlay:motion", json!({ "x": nx, "y": ny, "target": label }));
+                        break;
+                    }
+                }
             }
         }
-        if step < steps { std::thread::sleep(std::time::Duration::from_millis(6));
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let deadline = (elapsed + Duration::from_millis(8)).min(duration);
+        std::thread::sleep(deadline.saturating_sub(began.elapsed()));
     }
     Ok(())
 }
@@ -1453,7 +1476,7 @@ fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState, app: &A
         }
         if let Some(target_name) = args.get("target_name").and_then(Value::as_str) {
             let window_title = args.get("window_title").and_then(Value::as_str);
-            if window_title.is_none() {
+            if window_title.map_or(true, |title| title.trim().is_empty()) {
                 return Err(
                     "Specify the exact window_title when targeting a named control.".into(),
                 );
@@ -2479,7 +2502,10 @@ fn click_accessible_element(
             .map_err(|e| format!("Could not list desktop windows: {e}"))?;
         let mut seen_controls = std::collections::HashSet::new();
         let mut matches = Vec::new();
+        let filter = requested_window.map(|w| w.trim().to_lowercase());
+        let requested_name_trimmed = requested_name.trim();
         for window_index in 0..windows.Length().unwrap_or(0).min(40) {
+            require_computer_control(state)?;
             let Ok(window) = windows.GetElement(window_index) else {
                 continue;
             };
@@ -2487,8 +2513,8 @@ fn click_accessible_element(
                 .CurrentName()
                 .map(|name| name.to_string())
                 .unwrap_or_default();
-            if requested_window
-                .map(|filter| !title.to_lowercase().contains(&filter.trim().to_lowercase()))
+            if filter.as_deref()
+                .map(|part| !title.to_lowercase().contains(part))
                 .unwrap_or(false)
             {
                 continue;
@@ -2497,6 +2523,9 @@ fn click_accessible_element(
                 continue;
             };
             for element_index in 0..descendants.Length().unwrap_or(0).min(3000) {
+                if element_index % 32 == 0 {
+                    require_computer_control(state)?;
+                }
                 let Ok(element) = descendants.GetElement(element_index) else {
                     continue;
                 };
@@ -2504,7 +2533,7 @@ fn click_accessible_element(
                     .CurrentName()
                     .map(|name| name.to_string())
                     .unwrap_or_default();
-                if name.trim().eq_ignore_ascii_case(requested_name.trim()) {
+                if name.trim().eq_ignore_ascii_case(requested_name_trimmed) {
                     let role = element
                         .CurrentControlType()
                         .map(|kind| control_role(kind.0))
@@ -2575,13 +2604,22 @@ fn click_accessible_element(
             }
         }
         require_computer_control(state)?;
+        // A typing request must never invoke, select or toggle the target.
+        if focus_only {
+            if role != "Edit" && role != "ComboBox" {
+                return Err(format!("Cannot type into a {role}. Inspect the editable field first."));
+            }
+            element.SetFocus()
+                .map_err(|e| format!("Windows could not focus '{requested_name}': {e}"))?;
+            if !element.CurrentHasKeyboardFocus().unwrap_or_default().as_bool() {
+                return Err("The requested field did not confirm keyboard focus. No text sent.".into());
+            }
+            return Ok(format!("Focused {role} '{requested_name}' in '{window}'."));
+        }
         let target = element.CurrentBoundingRectangle().ok()
             .filter(|rect| rect.right > rect.left && rect.bottom > rect.top)
             .map(|rect| POINT { x: rect.left.midpoint(rect.right), y: rect.top.midpoint(rect.bottom) });
-        if let Some(point) = target.filter(|_| !focus_only) {
-            show_pointer_feedback(app, state, point.x, point.y, "target");
-        }
-        if let Some(point) = target.filter(|_| !focus_only) {
+        if let Some(point) = target {
             if let Some(hwnd) = hwnd.filter(|handle| !handle.0.is_null() && GetForegroundWindow() != *handle) {
                 let _ = SetForegroundWindow(hwnd);
             }
@@ -2617,19 +2655,14 @@ fn click_accessible_element(
                 pattern.Expand()
                     .map_err(|e| format!("Windows could not expand '{requested_name}': {e}"))?;
             }
-            if let Some(point) = target.filter(|_| !focus_only) {
+            if let Some(point) = target {
                 show_pointer_feedback(app, state, point.x, point.y, "click");
             }
             return Ok(format!("Opened {role} '{requested_name}' in '{window}'. Inspect the revealed controls."));
-        } else if focus_only {
-            element
-                .SetFocus()
-                .map_err(|e| format!("Windows could not focus '{requested_name}': {e}"))?;
-            return Ok(format!("Focused {role} '{requested_name}' in '{window}'."));
         } else {
             return Err(format!("'{requested_name}' does not expose a safe Windows UI action. Use a fresh screen capture and click the visible control."));
         }
-        if let Some(point) = target.filter(|_| !focus_only) {
+        if let Some(point) = target {
             show_pointer_feedback(app, state, point.x, point.y, "click");
         }
         Ok(format!(
@@ -3603,14 +3636,29 @@ static TERMINAL_RUNTIME: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 #[cfg(windows)]
 fn orbit_powershell() -> Command {
-    let mut cmd = Command::new("powershell.exe");
+    bundled_command("powershell.exe")
+}
+
+fn bundled_command(program: &str) -> Command {
+    #[cfg(windows)]
+    let bundled = TERMINAL_RUNTIME.get().and_then(|dir| match program.to_ascii_lowercase().as_str() {
+        "git" | "git.exe" => Some(dir.join("mingit/cmd/git.exe")),
+        "python" | "python.exe" => Some(dir.join("python/python.exe")),
+        "node" | "node.exe" => Some(dir.join("node.exe")),
+        _ => None,
+    }).filter(|p| p.is_file());
+    #[cfg(windows)]
+    let mut cmd = bundled.map(Command::new).unwrap_or_else(|| Command::new(program));
+    #[cfg(not(windows))]
+    let cmd = Command::new(program);
+    #[cfg(windows)]
     if let Some(runtime) = TERMINAL_RUNTIME.get() {
         // Only the child shell inherits these paths. Prefer existing project tools
         // over the fallback, but avoid opening the Microsoft Store alias.
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut dirs: Vec<_> = std::env::split_paths(&path).collect();
         let at = dirs.iter().position(|p| p.ends_with("Microsoft/WindowsApps")).unwrap_or(dirs.len());
-        dirs.splice(at..at, [runtime.clone(), runtime.join("python")]);
+        dirs.splice(at..at, [runtime.clone(), runtime.join("python"), runtime.join("mingit/cmd")]);
         if let Ok(value) = std::env::join_paths(dirs) {
             cmd.env("PATH", value);
         }
@@ -4141,7 +4189,7 @@ if ($exact.Count -eq 1) {{
         }
         n if harness_tools::is_harness_tool(n) => {
             state.require_running_turn()?;
-            harness_tools::run(n, &args, &user_home_directory()?, &resolve_user_path)
+            harness_tools::run(n, &args, &user_home_directory()?, &resolve_user_path, &|| state.require_running_turn())
         }
         _ => Err("Unknown agent tool.".into()),
     }
@@ -4251,7 +4299,7 @@ pub fn run() {
         })
         .manage(AgentState::default())
         .manage(MouseOverlayState::default())
-        .invoke_handler(tauri::generate_handler![take_relay_log,
+        .invoke_handler(tauri::generate_handler![game_mode::game_mode_status, game_mode::game_mode_set, game_mode::game_mode_config_get, game_mode::game_mode_config_set, take_relay_log,
             app_build_info,
             read_image_data_url,
             check_for_update,
@@ -4431,30 +4479,25 @@ fn monitor_for_app(_app: &str) -> Option<u32> {
 }
 
 
+// Only probe supported localhost presets. Never enumerate unrelated listeners.
+async fn local_server_at(port: u16) -> Option<Value> {
+    let endpoint = format!("http://127.0.0.1:{port}/v1");
+    let response = client().ok()?.get(api_url(&endpoint, "models").ok()?)
+        .timeout(Duration::from_millis(1800)).send().await.ok()?;
+    if !response.status().is_success() { return None; }
+    let models: Vec<String> = response.json::<ModelList>().await.ok()?.data.into_iter()
+        .map(|model| model.id).filter(|id| !id.trim().is_empty()).collect();
+    if models.is_empty() { return None; }
+    Some(json!({ "name": format!("Server on port {port}"), "endpoint": endpoint, "models": models }))
+}
+
 #[tauri::command]
 async fn detect_local_servers() -> Result<Vec<Value>, String> {
-    use std::os::windows::process::CommandExt; let mut candidates: Vec<(u16, String)> = Vec::new(); if let Ok(o) = std::process::Command::new("netstat").args(["-ano","-p","TCP"]).creation_flags(0x08000000).output() { for l in String::from_utf8_lossy(&o.stdout).lines() { let p: Vec<&str> = l.split_whitespace().collect(); if p.len() >= 4 && p[3] == "LISTENING" && (p[1].starts_with("127.0.0.1:") || p[1].starts_with("0.0.0.0:")) { if let Some(port) = p[1].rsplit(":").next().and_then(|x| x.parse::<u16>().ok()) { if port >= 1024 && !candidates.iter().any(|c| c.0 == port) { candidates.push((port, format!("Server on port {port}"))); } } } } }
-    let mut found: Vec<Value> = Vec::new();
-    for (port, name) in candidates {
-        let endpoint = format!("http://127.0.0.1:{port}/v1");
-        let Ok(url) = api_url(&endpoint, "models") else { continue };
-        let Ok(http) = client() else { continue };
-        let Ok(response) = http
-            .get(url)
-            .timeout(std::time::Duration::from_millis(400))
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !response.status().is_success() {
-            continue;
-        }
-        let Ok(list) = response.json::<ModelList>().await else { continue };
-        let models: Vec<String> = list.data.into_iter().map(|m| m.id).collect();
-        found.push(json!({ "name": name, "endpoint": endpoint, "models": models }));
-    }
-    Ok(found)
+    let (gateway, ollama, studio, llama, vllm) = tokio::join!(
+        local_server_at(1235), local_server_at(11434), local_server_at(1234),
+        local_server_at(8080), local_server_at(8000)
+    );
+    Ok([gateway, ollama, studio, llama, vllm].into_iter().flatten().collect())
 }
 
 fn model_http_error(status: reqwest::StatusCode, body: &str) -> String {

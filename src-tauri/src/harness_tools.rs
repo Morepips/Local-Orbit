@@ -50,7 +50,7 @@ fn folder(args: &Value, resolve: &dyn Fn(&str) -> Result<PathBuf, String>) -> Re
 
 /// Runs one harness tool. `resolve` turns a user path into an absolute one
 /// (same rules as the file tools); `home` is the user's home folder.
-fn run_core(name: &str, args: &Value, home: &Path, resolve: &dyn Fn(&str) -> Result<PathBuf, String>) -> Result<String, String> {
+fn run_core(name: &str, args: &Value, home: &Path, resolve: &dyn Fn(&str) -> Result<PathBuf, String>, check: &dyn Fn() -> Result<(), String>) -> Result<String, String> {
     match name {
         "memory" => {
             let mem = Memory { path: data_dir(home).join("memory.tsv") };
@@ -61,13 +61,13 @@ fn run_core(name: &str, args: &Value, home: &Path, resolve: &dyn Fn(&str) -> Res
                 _ => Err("action must be remember, recall or forget.".into()),
             }
         }
-        "glob_files" => Ok(core::glob_files(&folder(args, resolve)?, text(args, "pattern")?, 100)),
+        "glob_files" => core::glob_files(&folder(args, resolve)?, text(args, "pattern")?, 100, check),
         "grep_files" => core::grep_files(
             &folder(args, resolve)?,
             text(args, "pattern")?,
             args.get("file_glob").and_then(Value::as_str),
             args.get("ignore_case").and_then(Value::as_bool).unwrap_or(false),
-            60,
+            60, check,
         ),
         "plan" => match text(args, "action")? {
             "set" => PLANNER.set(&string_list(args, "steps")?),
@@ -113,7 +113,7 @@ mod tests {
         d
     }
     fn call(name: &str, args: Value, home: &Path) -> Result<String, String> {
-        run(name, &args, home, &|p: &str| Ok(PathBuf::from(p)))
+        run(name, &args, home, &|p: &str| Ok(PathBuf::from(p)), &|| Ok(()))
     }
     fn s(p: &Path) -> String { p.to_string_lossy().into_owned() }
 
@@ -217,7 +217,7 @@ mod tests {
     }
 }
 
-pub fn run(name: &str, args: &Value, home: &Path, resolve: &dyn Fn(&str) -> Result<PathBuf, String>) -> Result<String, String> { if crate::window_tools::is_window_tool(name) { return crate::window_tools::run(name, args); } run_core(name, args, home, resolve) }
+pub fn run(name: &str, args: &Value, home: &Path, resolve: &dyn Fn(&str) -> Result<PathBuf, String>, check: &dyn Fn() -> Result<(), String>) -> Result<String, String> { if crate::window_tools::is_window_tool(name) { return crate::window_tools::run(name, args); } run_core(name, args, home, resolve, check) }
 
 #[cfg(test)]
 mod hide_tests {

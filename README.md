@@ -39,7 +39,7 @@ Windows may list an older Local Orbit installation separately from Orbit. Keep a
 
 ## Build from source
 
-Install the Rust toolchain and the [Tauri prerequisites for Windows](https://v2.tauri.app/start/prerequisites/). The frontend is plain HTML, CSS, and JavaScript. On Windows, the build uses PowerShell 7 to stage the pinned REA and Node.js runtime in the installer. The Windows MSI also includes the CPython 3.14.11 embeddable distribution. Orbit adds bundled python and node to its terminal sessions without changing the system PATH. Standard-library scripts need no separate interpreter installation. Project dependencies, pip, npm and a model endpoint are separate.
+Install the Rust toolchain and the [Tauri prerequisites for Windows](https://v2.tauri.app/start/prerequisites/). The frontend is plain HTML, CSS, and JavaScript. On Windows, the build uses PowerShell 7 to stage the pinned REA and Node.js runtime in the installer. The Windows x64 MSI includes CPython 3.14.11 and portable MinGit 2.56.1.2. Orbit adds bundled Python, Node and Git to its terminal sessions without changing the system PATH. Standard-library scripts need no separate interpreter installation. Project dependencies, pip, npm and a model endpoint are separate.
 
 ```powershell
 cargo install tauri-cli --version "^2"
@@ -79,3 +79,10 @@ MIT. See [LICENSE](LICENSE).
 
 Full access mode runs relay commands without asking. Ask mode (the default for new installs) prompts before anything beyond simple read-only commands. Press Esc at any time to stop the relay.
 
+
+
+### Local tools on Windows
+
+The Windows x64 installer includes the runtimes for built-in local search, file editing, Git inspection and standard-library Python and Node scripts. A running model server is required. Initial discovery checks loopback ports 1235, 11434, 1234, 8080 and 8000 concurrently. For other ports use **Connect a model**. Online search and weather need network access. Tools that control specific apps require those apps or their web services. Project-specific packages and compilers remain separate.
+
+The portable Git distribution includes its license and comes from the [Git for Windows 2.56.1.windows.2 release](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2). To check tool routing after staging, run `src-tauri\resources\rea-runtime\node.exe --test tests/tool-routing.test.cjs` from the project root.
