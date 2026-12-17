@@ -33,10 +33,16 @@ pub fn replace_once(content: &str, old: &str, new: &str) -> Result<String, Strin
         return Err("old_text cannot be empty.".into());
     }
     // Models send "\n" line endings, while many Windows files use "\r\n".
-    let (old, new) = if content.contains("\r\n") && !old.contains('\r') {
-        (old.replace('\n', "\r\n"), new.replace("\r\n", "\n").replace('\n', "\r\n"))
+    let windows_lines = content.contains("\r\n");
+    let old = if windows_lines && !old.contains('\r') {
+        old.replace('\n', "\r\n")
     } else {
-        (old.to_string(), new.to_string())
+        old.to_string()
+    };
+    let new = if windows_lines {
+        new.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        new.to_string()
     };
     let first = content
         .find(&old)
@@ -279,6 +285,7 @@ mod tests {
 
     #[test]
     fn edit_keeps_windows_line_endings() {
+        assert_eq!(replace_once("a\r\nb\r\n", "a\r\nb", "c\nd").unwrap(), "c\r\nd\r\n");
         assert_eq!(replace_once("one\r\ntwo\r\n", "one\ntwo", "1\n2").unwrap(), "1\r\n2\r\n");
     }
 

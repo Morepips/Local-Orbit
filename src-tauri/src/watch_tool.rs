@@ -67,7 +67,7 @@ fn file_contains(path: &Path, text: &str) -> Result<bool, String> {
 }
 
 #[cfg(windows)]
-fn process_running(name: &str) -> Result<bool, String> {
+pub(crate) fn process_running(name: &str) -> Result<bool, String> {
     use windows::Win32::{
         Foundation::{CloseHandle, ERROR_NO_MORE_FILES},
         System::Diagnostics::ToolHelp::{
@@ -108,7 +108,7 @@ fn process_running(name: &str) -> Result<bool, String> {
 }
 
 #[cfg(not(windows))]
-fn process_running(_name: &str) -> Result<bool, String> {
+pub(crate) fn process_running(_name: &str) -> Result<bool, String> {
     Err("process_exited is only available on Windows.".into())
 }
 

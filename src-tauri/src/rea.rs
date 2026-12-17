@@ -326,7 +326,18 @@ mod tests {
         let fixture = base
             .join("../work")
             .join(format!("rea smoke {}", std::process::id()));
-        std::fs::create_dir_all(&fixture).unwrap();
+        std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        std::fs::create_dir(&fixture).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for file in ["main.js", "package.json"] {
+                    let _ = std::fs::remove_file(self.0.join(file));
+                }
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(fixture.clone());
         std::fs::write(
             fixture.join("package.json"),
             r#"{"name":"orbit-rea-smoke","type":"module"}"#,

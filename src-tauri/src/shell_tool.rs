@@ -96,11 +96,12 @@ fn push(output: &mut String, line: &str, truncated: &mut bool) {
 fn wrap(command: &str, marker: &str) -> String {
     let encoded = base64(command.as_bytes());
     format!(
-        "$global:LASTEXITCODE = 0; $Error.Clear(); \
+        "$global:LASTEXITCODE = 0; $Error.Clear(); $orbitHadError = $false; \
          try {{ . ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))) 2>&1 \
+         | ForEach-Object {{ if ($_ -is [System.Management.Automation.ErrorRecord] -and $_.FullyQualifiedErrorId -notlike 'NativeCommandError*') {{ $orbitHadError = $true }}; $_ }} \
          | Out-String -Stream | ForEach-Object {{ [Console]::Out.WriteLine($_) }} }} \
          catch {{ [Console]::Out.WriteLine($_.ToString()); $global:LASTEXITCODE = 1 }}; \
-         $orbitCode = if ($global:LASTEXITCODE) {{ $global:LASTEXITCODE }} else {{ 0 }}; \
+         $orbitCode = if ($global:LASTEXITCODE) {{ $global:LASTEXITCODE }} elseif ($orbitHadError) {{ 1 }} else {{ 0 }}; \
          [Console]::Out.WriteLine('{marker}' + $orbitCode)"
     )
 }

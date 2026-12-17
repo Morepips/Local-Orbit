@@ -4,6 +4,8 @@ mod tools;
 mod public_page;
 mod shell_tool;
 mod harness_core;
+mod tally;
+mod verify;
 #[cfg(windows)]
 mod rea;
 mod harness_tools;
@@ -1486,7 +1488,7 @@ fn perform_keyboard_action(name: &str, args: &Value, state: &AgentState, app: &A
                 .get("match_index")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
-            click_accessible_element(target_name, window_title, control_type, match_index, true, state, app)
+            click_accessible_element(target_name, window_title, control_type, match_index, true, state, Some(app))
                 .map_err(|error| format!("{error} If the right field already has keyboard focus, call type_text again without target_name."))?;
         }
         require_computer_control(state)?;
@@ -1768,19 +1770,24 @@ fn set_window_text(
                 .CurrentControlType()
                 .map(|kind| control_role(kind.0))
                 .unwrap_or("Control");
-            if role != "Edit" || element.CurrentIsOffscreen().unwrap_or_default().as_bool() {
+            if role != "Edit" || !element.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
+                || !element.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
+                || !element.CurrentIsEnabled().is_ok_and(|v| v.as_bool()) {
                 continue;
             }
             let name = element.CurrentName().map(|n| n.to_string()).unwrap_or_default();
             if !want.is_empty() && !name.to_lowercase().contains(&want) {
                 continue;
             }
+            if target.is_some() {
+                return Err("More than one text box matched. Specify a unique control name.".into());
+            }
             target = Some((element, name));
-            break;
         }
         let Some((field, field_name)) = target else {
             return Err("No visible text box matched. Call read_window to see the [Edit] controls and their names.".into());
         };
+        require_computer_control(state)?;
         let _ = field.SetFocus();
         let pattern: IUIAutomationValuePattern = field
             .GetCurrentPatternAs(UIA_ValuePatternId)
@@ -1788,9 +1795,21 @@ fn set_window_text(
         pattern
             .SetValue(&windows::core::BSTR::from(text))
             .map_err(|e| format!("The app refused the text: {e}"))?;
-        let back = pattern.CurrentValue().map(|v| v.to_string()).unwrap_or_default();
-        if !back.trim().is_empty() && !back.split_whitespace().collect::<Vec<_>>().join(" ").contains(&text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(24).collect::<String>()) {
-            return Err("The app did not keep the text. Nothing was sent.".into());
+        // Chromium can publish the new accessible value after SetValue returns.
+        // Poll the same field without resending input or submitting a second time.
+        let expected = text.replace("\r\n", "\n");
+        let deadline = Instant::now() + Duration::from_millis(900);
+        loop {
+            require_computer_control(state)?;
+            let current = field.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|fresh| fresh.CurrentValue());
+            if current.is_ok_and(|v| v.to_string().replace("\r\n", "\n") == expected) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("The complete field value could not be verified. Nothing submitted. Read the window before retrying.".into());
+            }
+            thread::sleep(Duration::from_millis(35));
         }
         let wrote = format!("Wrote {} characters into \"{}\" in {}.", text.chars().count(), field_name, title);
         if !submit {
@@ -2172,7 +2191,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
             if pending.is_empty() {
                 store.0.remove(&key);
                 if run { return Ok("No new marked command could be read. Nothing ran.".into()); }
-            } else if relay_needs_preview(&mut store.0, key, state.turn_id, &pending, run) {
+            } else if !relay_full_access(state) && relay_needs_preview(&mut store.0, key, state.turn_id, &pending, run) {
                 let list = pending.iter().enumerate().map(|(i, b)| format!("[{} of {}]\n{b}", i + 1, pending.len())).collect::<Vec<_>>().join("\n\n");
                 let reason = if run { " Missing or changed preview. Review these commands again." } else { "" };
                 return Ok(format!("NOT RUN YET.{reason} Call relay_round with run=true only after reviewing this preview.\nLatest reply:\n{}\n\nCommands in order:\n{list}", last_chars(&relay_latest_reply(&text).join("\n"), 1200)));
@@ -2188,6 +2207,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
 
     let total = queue.len();
     let mut report: Vec<String> = Vec::new();
+    let mut attempted = 0;
     for (i, block) in queue.iter().enumerate() {
         state.require_running_turn()?;
         if !relay_read_only(block) && !relay_full_access(state) && !relay_user_allows(block) {
@@ -2201,6 +2221,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
             break;
         }
         RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay ran a {} character command", block.chars().count()));
+        attempted += 1;
         let (output, ok) = match shell_tool::run(block, 240, false) {
             Ok(text) => (text, true),
             Err(text) => (text, false),
@@ -2229,8 +2250,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
     }
     let sent = set_window_text(&target, control_name, &message, true, state)?;
     Ok(format!(
-        "Ran {} of {total} command(s) in order. {sent}\nRound finished. Unless the user asked for one round only, call relay_round again to read the reply.",
-        report.len()
+        "Attempted {attempted} of {total} command(s) in order. {sent}\nRound finished. Unless the user asked for one round only, call relay_round again to read the reply.",
     ))
 }
 
@@ -2240,11 +2260,48 @@ fn relay_round(_title_filter: &str, _control_name: &str, _wait_secs: u64, _run: 
 }
 
 #[cfg(windows)]
-fn read_window_text(
+fn window_app_name(handle: windows::Win32::Foundation::HWND) -> Option<String> {
+    xcap::Window::all().ok()?.into_iter()
+        .find(|window| window.id().ok() == Some(handle.0 as u32))?
+        .app_name().ok().filter(|name| !name.trim().is_empty())
+}
+
+#[cfg(windows)]
+fn visible_field_text(element: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Option<String> {
+    unsafe {
+        if element.CurrentIsPassword().ok()?.as_bool() || element.CurrentIsOffscreen().ok()?.as_bool() {
+            return None;
+        }
+        if let Ok(ranges) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .and_then(|pattern| pattern.GetVisibleRanges())
+        {
+            let mut parts = Vec::new();
+            for i in 0..ranges.Length().unwrap_or(0).min(16) {
+                if let Ok(text) = ranges.GetElement(i).and_then(|range| range.GetText(24000)) {
+                    parts.push(text.to_string());
+                }
+            }
+            if !parts.is_empty() { return Some(parts.join("\n")); }
+        }
+        // Older single-line edit controls may expose only ValuePattern.
+        element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|pattern| pattern.CurrentValue()).ok()
+            .map(|v| v.to_string().chars().take(24000).collect())
+    }
+}
+
+#[cfg(windows)]
+fn read_window_text(title: &str, offset: usize, from_end: bool, tail: Option<usize>) -> Result<String, String> {
+    read_window_contents(title, offset, from_end, tail, false)
+}
+
+#[cfg(windows)]
+fn read_window_contents(
     title_filter: &str,
     offset: usize,
     from_end: bool,
     document_tail: Option<usize>,
+    include_fields: bool,
 ) -> Result<String, String> {
     use windows::Win32::UI::Accessibility::{
         TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
@@ -2252,7 +2309,7 @@ fn read_window_text(
 
     const PAGE: usize = 6000;
     let wanted = title_filter.trim().to_lowercase();
-    if wanted.is_empty() {
+    if wanted.is_empty() && !include_fields {
         return Err("Provide part of the window title.".into());
     }
     with_ui_automation(|automation| unsafe {
@@ -2265,12 +2322,16 @@ fn read_window_text(
         let windows = root
             .FindAll(TreeScope_Children, &condition)
             .map_err(|e| format!("Could not list desktop windows: {e}"))?;
+        let foreground = GetForegroundWindow();
         let mut best = None;
         let mut matches_orbit = false;
         for index in 0..windows.Length().unwrap_or(0).min(80) {
             let Ok(window) = windows.GetElement(index) else {
                 continue;
             };
+            if wanted.is_empty() && (foreground.0.is_null() || window.CurrentNativeWindowHandle().ok() != Some(foreground)) {
+                continue;
+            }
             let title = window.CurrentName().map(|n| n.to_string()).unwrap_or_default();
             let lower = title.to_lowercase();
             if title.trim().is_empty() || !lower.contains(&wanted) {
@@ -2298,6 +2359,12 @@ fn read_window_text(
                 title_filter.trim().chars().take(80).collect::<String>()
             ));
         };
+        let title = if include_fields {
+            let handle = window.CurrentNativeWindowHandle().ok();
+            let app = handle.and_then(window_app_name).unwrap_or_else(|| "unknown".into());
+            let position = if handle == Some(foreground) { "foreground" } else { "background" };
+            format!("{title}\nApp: {app} ({position})")
+        } else { title };
         let items = window
             .FindAll(TreeScope_Descendants, &condition)
             .map_err(|e| format!("Could not read that window: {e}"))?;
@@ -2328,6 +2395,25 @@ fn read_window_text(
                     }
                 }
             }
+            if include_fields && element.CurrentIsOffscreen().is_ok_and(|v| v.as_bool()) {
+                continue;
+            }
+            if element.CurrentIsPassword().is_ok_and(|v| v.as_bool()) {
+                continue;
+            }
+            if include_fields && matches!(role, "Edit" | "Document") {
+                let label = element.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+                let value = visible_field_text(&element).unwrap_or_default();
+                if !value.trim().is_empty() {
+                    if role == "Edit" {
+                        let field = json!({"control_name": label, "value": value});
+                        lines.push(format!("[Edit] {field}"));
+                    } else {
+                        lines.push(format!("[Document] {label}\n{value}"));
+                    }
+                    continue;
+                }
+            }
             let name = element.CurrentName().map(|n| n.to_string()).unwrap_or_default();
             let name = name.trim();
             if name.is_empty() {
@@ -2337,6 +2423,7 @@ fn read_window_text(
                 "Text" => name.to_string(),
                 "Button" | "Hyperlink" | "MenuItem" | "TabItem" | "CheckBox" | "RadioButton"
                 | "ComboBox" | "Edit" | "SplitButton" => format!("[{role}] {name}"),
+                "ListItem" | "TreeItem" | "DataItem" | "StatusBar" if include_fields => format!("[{role}] {name}"),
                 _ => continue,
             };
             if lines.last() != Some(&line) {
@@ -2370,6 +2457,11 @@ fn read_window_text(
 }
 
 #[cfg(not(windows))]
+fn read_window_contents(_title_filter: &str, _offset: usize, _from_end: bool, _document_tail: Option<usize>, _include_fields: bool) -> Result<String, String> {
+    Err("Reading a window needs Windows.".into())
+}
+
+#[cfg(not(windows))]
 fn read_window_text(_title_filter: &str, _offset: usize, _from_end: bool, _document_tail: Option<usize>) -> Result<String, String> {
     Err("Reading a window needs Windows.".into())
 }
@@ -2385,8 +2477,34 @@ fn visible_control_bounds(element: &windows::Win32::UI::Accessibility::IUIAutoma
         rect.right.saturating_sub(rect.left), rect.bottom.saturating_sub(rect.top)))
 }
 
+// Some app windows expose only the document title, without an app suffix.
+#[cfg(windows)]
+fn title_for_app(filter: &str) -> Result<String, String> {
+    let wanted = filter.trim().to_lowercase();
+    if wanted.is_empty() { return Ok(String::new()); }
+    let Ok(windows) = xcap::Window::all() else { return Ok(filter.to_string()); };
+    let mut matches = Vec::new();
+    for window in &windows {
+        let Ok(title) = window.title() else { continue };
+        if title.trim().is_empty() { continue; }
+        if title.eq_ignore_ascii_case(filter.trim()) { return Ok(title); }
+        let Ok(app) = window.app_name() else { continue };
+        let app = app.to_lowercase();
+        if app == wanted || app.strip_suffix(" browser") == Some(wanted.as_str()) {
+            matches.push(title);
+        }
+    }
+    match matches.len() {
+        0 => Ok(filter.to_string()),
+        1 => Ok(matches.remove(0)),
+        _ => Err(format!("Several windows belong to {filter}. Specify the exact window title."))
+    }
+}
+
 #[cfg(windows)]
 fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
+    let resolved = window_filter.map(title_for_app).transpose()?;
+    let window_filter = resolved.as_deref();
     with_ui_automation(|automation| unsafe {
         let root = automation
             .GetRootElement()
@@ -2406,6 +2524,9 @@ fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
             });
             if matches_target {
                 output.push_str(&format!("Foreground window: {}\n", title.chars().take(160).collect::<String>()));
+                if let Some(app) = window_app_name(foreground) {
+                    output.push_str(&format!("Foreground app: {app}\n"));
+                }
                 if let Ok(focused) = automation.GetFocusedElement() {
                     let role = focused.CurrentControlType().map(|kind| control_role(kind.0)).unwrap_or("Control");
                     let name = focused.CurrentName().map(|name| name.to_string()).unwrap_or_default();
@@ -2423,6 +2544,10 @@ fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
             let Ok(window) = windows.GetElement(window_index) else {
                 continue;
             };
+            if window_filter.is_some_and(|v| v.trim().is_empty())
+                && (foreground.0.is_null() || window.CurrentNativeWindowHandle().ok() != Some(foreground)) {
+                continue;
+            }
             let title = window
                 .CurrentName()
                 .map(|name| name.to_string())
@@ -2448,6 +2573,7 @@ fn inspect_desktop_ui(window_filter: Option<&str>) -> Result<String, String> {
                 let Ok(element) = descendants.GetElement(element_index) else {
                     continue;
                 };
+                if element.CurrentIsPassword().is_ok_and(|v| v.as_bool()) { continue; }
                 let name = element
                     .CurrentName()
                     .map(|name| name.to_string())
@@ -2520,8 +2646,10 @@ fn click_accessible_element(
     requested_match_index: Option<usize>,
     focus_only: bool,
     state: &AgentState,
-    app: &AppHandle,
+    app: Option<&AppHandle>,
 ) -> Result<String, String> {
+    let resolved = requested_window.map(title_for_app).transpose()?;
+    let requested_window = resolved.as_deref();
     with_ui_automation(|automation| unsafe {
         let root = automation
             .GetRootElement()
@@ -2657,7 +2785,7 @@ fn click_accessible_element(
             }
             // This movement is feedback only. UI Automation performs activation on
             // the exact control even when Windows refuses the foreground request.
-            move_visible_cursor(app, state, point.x, point.y)?;
+            if let Some(app) = app { move_visible_cursor(app, state, point.x, point.y)?; }
         }
         require_computer_control(state)?;
         if let Ok(pattern) =
@@ -2687,14 +2815,14 @@ fn click_accessible_element(
                 pattern.Expand()
                     .map_err(|e| format!("Windows could not expand '{requested_name}': {e}"))?;
             }
-            if let Some(point) = target {
+            if let (Some(app), Some(point)) = (app, target) {
                 show_pointer_feedback(app, state, point.x, point.y, "click");
             }
             return Ok(format!("Opened {role} '{requested_name}' in '{window}'. Inspect the revealed controls."));
         } else {
             return Err(format!("'{requested_name}' does not expose a safe Windows UI action. Use a fresh screen capture and click the visible control."));
         }
-        if let Some(point) = target {
+        if let (Some(app), Some(point)) = (app, target) {
             show_pointer_feedback(app, state, point.x, point.y, "click");
         }
         Ok(format!(
@@ -2719,7 +2847,7 @@ fn click_accessible_element(
     _requested_match_index: Option<usize>,
     _focus_only: bool,
     _state: &AgentState,
-    _app: &AppHandle,
+    _app: Option<&AppHandle>,
 ) -> Result<String, String> {
     Err(
         "Windows UI Automation is only available on Windows. Use the screenshot controls instead."
@@ -3318,7 +3446,7 @@ fn build_tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"click_element","description":"FASTEST way to activate one exact, visible, enabled control by its accessible name using native Windows UI Automation. No screenshot or mouse coordinates needed. If the name is ambiguous, use inspect_desktop then click_ui_element with the exact window, control type, and match index. If the control has no safe accessibility action, use a fresh screenshot and click_mouse.","parameters":{"type":"object","properties":{"name":{"type":"string","maxLength":120},"app":{"type":"string","maxLength":80}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"search_web","description":"Search public web results without opening a browser. Sends the public query to the configured search provider and returns snippets and links. Do not include private information.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"focus_app","description":"Focus an open app by window title. To open a known local folder directly in Windows File Explorer, pass app='File Explorer' and folder_path. For other app launches, pass the exact Start menu name and set launch_if_closed. Inspect the resulting window to verify it opened.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80},"launch_if_closed":{"type":"boolean"},"folder_path":{"type":"string","description":"Existing local drive directory, only for File Explorer."}},"required":["app"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"list_elements","description":"List up to 40 named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"list_elements","description":"List named clickable controls (buttons, links, tabs, inputs) in the focused window or the named app. Cheap alternative to a screenshot.","parameters":{"type":"object","properties":{"app":{"type":"string","maxLength":80}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_spotify","description":"Open a Spotify search for the song and artist in the Spotify desktop app. After it returns, reply with one short line saying what is playing. Never click or screenshot Spotify. Only use when the user asked for Spotify.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":200}},"required":["query"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"open_youtube","description":"Open the song title or query in YouTube using the system default browser. Orbit looks up the top matching video and opens it directly, and it starts playing by itself. If the result says it opened the top result directly, the task is finished: reply with the title and do not click, inspect, or capture the screen. Only if the result says it opened the search page should you continue by inspecting the screen and choosing the first visible title match. Do not use Spotify when the user asked for YouTube.","parameters":{"type":"object","properties":{"song_title":{"type":"string","maxLength":200}},"required":["song_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"list_files","description":"List the files and folders immediately inside a path. Relative paths start from the user's home directory; absolute paths can point anywhere the user account can access.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
@@ -3332,7 +3460,7 @@ fn build_tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"run_shell","description":"Run a command in a persistent PowerShell session that keeps its working directory, variables, and environment between calls. Pass PowerShell code directly. A timeout discards the session. Set reset to true to start fresh before running the command. The user reviews each call unless Full access is active.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30},"reset":{"type":"boolean","default":false}},"required":["command"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"capture_screen","description":"Read a display, or only one app window when window_title is set. Prefer window_title when the task is about one app. Set text_only for text, labels or explicit coordinates to skip image processing when OCR succeeds. Omit it for visual layout, icons, or ambiguous controls. To read small text or tiny icons, set region to [x, y, width, height] in the preview coordinates of the full screenshot, or of that window's screenshot when window_title is also set: you get that area at full detail with a new capture_id, and clicks use the zoomed image coordinates.","parameters":{"type":"object","properties":{"monitor_id":{"type":"integer"},"window_title":{"type":"string"},"text_only":{"type":"boolean"},"region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"read_window","description":"Read ALL visible text and buttons of one app window directly, in reading order, with no screenshot and no clipboard. Pass part of the window title. Long windows come in pages: use offset to continue, or from_end true to read the newest text at the bottom, such as the latest chat message. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"offset":{"type":"integer"},"from_end":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"read_window","description":"Read visible accessible text, document ranges, form values and controls. Omit window_title for the foreground window. Use capture_screen for visual content or missing text. Long windows come in pages: use offset to continue, or from_end true to read the newest text at the bottom, such as the latest chat message. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"offset":{"type":"integer"},"from_end":{"type":"boolean"}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"set_window_text","description":"Write text straight into a text box of another app window, with no clicking, no keystrokes and no clipboard, and optionally press its Send button. Pass part of the window title and the text. control_name is optional; use it to pick a text box by name (read_window lists them as [Edit]). submit true presses the Send button after writing. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"text":{"type":"string"},"control_name":{"type":"string"},"submit":{"type":"boolean"}},"required":["window_title","text"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Call it first without run: it returns what the other window said and every new command in order, and runs nothing. Read the whole message, then call with run=true only if those commands are meant to be run now; the result is sent back there. Never retype the commands yourself, and never run them with run_shell. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"},"run":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
@@ -3343,6 +3471,8 @@ fn build_tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"press_key","description":"Press one supported desktop key: enter, tab, escape, backspace, delete, space, left, right, up, down, home, or end. Confirm focus from a recent UI Automation result or screenshot; do not capture again if focus is already known. Desktop control must be enabled.","parameters":{"type":"object","properties":{"key":{"type":"string","enum":["enter","tab","escape","backspace","delete","space","left","right","up","down","home","end"]}},"required":["key"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"hotkey","description":"Press a short keyboard combination such as [\"ctrl\",\"l\"] or [\"ctrl\",\"a\"]. Confirm focus from a recent UI Automation result or screenshot; do not inspect again if focus is already known. Supported keys are ctrl, shift, alt, win, letters a-z, digits 0-9, enter, tab, escape, backspace, delete, space, arrows, home, end, and f1-f12. Desktop control must be enabled.","parameters":{"type":"object","properties":{"keys":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}},"required":["keys"],"additionalProperties":false}}}),
     ];
+    tools.push(tally::definition());
+    tools.push(verify::definition());
     tools.extend(harness_tools::definitions());
     #[cfg(windows)]
     tools.push(rea::definition());
@@ -3646,21 +3776,34 @@ fn file_excerpt(content: &str, start_line: usize, line_count: usize) -> String {
     selected[..len].to_string()
 }
 
-fn read_capped<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
+fn read_capped<R: Read + Send + 'static>(mut reader: R) -> std::sync::mpsc::Receiver<std::io::Result<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
+        let mut truncated = false;
         let mut saved = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
                 Ok(count) => {
                     let room = MAX_TOOL_OUTPUT.saturating_sub(saved.len());
+                    truncated |= count > room;
                     saved.extend_from_slice(&buf[..count.min(room)]);
                 }
             }
         }
-        saved
-    })
+        let mut text = String::from_utf8_lossy(&saved).into_owned();
+        if truncated {
+            text.push_str("\n[output truncated]");
+        }
+        let _ = tx.send(Ok(text));
+    });
+    rx
 }
 
 #[cfg(windows)]
@@ -3705,7 +3848,7 @@ fn run_terminal_command(root: &Path, command: &str, state: &AgentState) -> Resul
     state.require_running_turn()?;
     #[cfg(windows)]
     let wrapped_command = format!(
-        "$ErrorActionPreference = 'Stop'\n{}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}\nexit 0",
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ErrorActionPreference = 'Stop'\n{}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}\nexit 0",
         command
     );
     #[cfg(windows)]
@@ -3767,16 +3910,21 @@ fn run_terminal_command(root: &Path, command: &str, state: &AgentState) -> Resul
             break status;
         }
     };
-    while !out.is_finished() || !err.is_finished() {
+    // Wake on EOF while still checking cancellation if a descendant holds the pipe.
+    let receive = |pipe: std::sync::mpsc::Receiver<std::io::Result<String>>| loop {
+        use std::sync::mpsc::RecvTimeoutError;
         state.require_running_turn()?;
         if started.elapsed() >= Duration::from_secs(180) {
             return Err("Terminal output did not close before the 3 minute limit.".into());
         }
-        thread::sleep(Duration::from_millis(50));
-    }
-    let mut output = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
-    let error_bytes = err.join().unwrap_or_default();
-    let errors = String::from_utf8_lossy(&error_bytes);
+        match pipe.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => return result.map_err(|e| format!("Terminal read failed: {e}")),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err("Terminal reader stopped.".into()),
+        }
+    };
+    let mut output = receive(out)?;
+    let errors = receive(err)?;
     if !errors.is_empty() {
         output.push_str("\n[stderr]\n");
         output.push_str(&errors);
@@ -3797,9 +3945,13 @@ async fn execute_agent_tool(
     name: String,
     arguments: String,
     approved: bool,
+    memory_enabled: Option<bool>,
     turn_id: Option<u64>,
     state: State<'_, AgentState>,
 ) -> Result<String, String> {
+    if name == "memory" && memory_enabled != Some(true) {
+        return Err("Personal memory is off for this conversation.".into());
+    }
     let mut state = state.inner().clone();
     state.turn_id = turn_id;
     tauri::async_runtime::spawn_blocking(move || {
@@ -3824,6 +3976,8 @@ fn execute_agent_tool_inner(
             | "relay_round"
             | "set_window_text"
             | "read_window"
+            | "app_state"
+            | "watch_chat"
             | "inspect_desktop"
             | "click_ui_element"
             | "move_mouse"
@@ -3846,7 +4000,7 @@ fn execute_agent_tool_inner(
         require_computer_control(state)?;
     }
     match name.as_str() {
-        "click_element" => { let n = args.get("name").and_then(Value::as_str).ok_or("An element name is required.")?; let a = args.get("app").and_then(Value::as_str); click_accessible_element(n, a, None, None, false, state, app) }
+        "click_element" => { let n = args.get("name").and_then(Value::as_str).ok_or("An element name is required.")?; let a = args.get("app").and_then(Value::as_str); click_accessible_element(n, a, None, None, false, state, Some(app)) }
         "focus_app" => {
             let name = args.get("app").and_then(Value::as_str).unwrap_or("").trim();
             if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
@@ -3986,7 +4140,7 @@ if ($exact.Count -eq 1) {{
         "inspect_desktop" => inspect_desktop_ui(args.get("window_title").and_then(Value::as_str)),
         "relay_round" => relay_round(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(20), args.get("run").and_then(Value::as_bool).unwrap_or(false), state),
         "set_window_text" => set_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("text").and_then(Value::as_str).ok_or("Text is required.")?, args.get("submit").and_then(Value::as_bool).unwrap_or(false), state),
-        "read_window" => read_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize, args.get("from_end").and_then(Value::as_bool).unwrap_or(false), None),
+        "read_window" => read_window_contents(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize, args.get("from_end").and_then(Value::as_bool).unwrap_or(false), None, true),
         "click_ui_element" => {
             let requested_name = args
                 .get("name")
@@ -3998,7 +4152,7 @@ if ($exact.Count -eq 1) {{
                 .get("match_index")
                 .and_then(Value::as_u64)
                 .map(|index| index as usize);
-            click_accessible_element(requested_name, window_title, control_type, match_index, false, state, app)
+            click_accessible_element(requested_name, window_title, control_type, match_index, false, state, Some(app))
         }
         "move_mouse" | "click_mouse" | "scroll_mouse" => perform_mouse_action(&name, &args, state, app),
         "type_text" | "press_key" => perform_keyboard_action(&name, &args, state, app),
@@ -4219,6 +4373,8 @@ if ($exact.Count -eq 1) {{
             let runtime = app.path().resource_dir().map_err(|_| "Could not find Orbit's runtime resources.")?.join("rea-runtime");
             rea::inspect(&runtime, &resolve_user_path(folder)?, || state.require_running_turn())
         }
+        "tally" => tally::run(&args),
+        "verify" => verify::run(&args),
         n if harness_tools::is_harness_tool(n) => {
             state.require_running_turn()?;
             harness_tools::run(n, &args, &user_home_directory()?, &resolve_user_path, &|| state.require_running_turn())
@@ -4782,3 +4938,51 @@ mod relay_output_tests {
         assert!(!relay_finished("Ran a 20 character block."));
     }
 }
+
+#[cfg(all(test, windows))]
+mod tool_smoke_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_checks_real_results() {
+        let root = std::env::temp_dir();
+        let state = AgentState::default();
+        let run = |cmd| run_terminal_command(&root, cmd, &state);
+        assert!(run("'café 雪'").unwrap().contains("café 雪"));
+        assert!(run("cmd /c exit 7").unwrap_err().contains("exit code 7"));
+        assert!(run("'x' * 30000").unwrap().contains("[output truncated]"));
+        assert!(run("throw 'broken'").unwrap_err().contains("broken"));
+        assert!(run("   ").is_err());
+    }
+
+    #[test]
+    fn edited_script_runs_and_returns_the_expected_value() {
+        let edits = json!([
+            {"old_text": "$n = 2\r\n$n + 1", "new_text": "$n = 6\n$n + 1"},
+            {"old_text": "+ 1", "new_text": "* 7"}
+        ]);
+        let (script, count) = multi_edit::apply("$n = 2\r\n$n + 1\r\n", Some(&edits)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(script, "$n = 6\r\n$n * 7\r\n");
+        let result = run_terminal_command(&std::env::temp_dir(), &script, &AgentState::default()).unwrap();
+        assert_eq!(result.lines().next(), Some("42"));
+    }
+
+    #[test]
+    fn persistent_shell_verifies_coding_tasks() {
+        let run = |cmd, reset| shell_tool::run(cmd, 15, reset).unwrap();
+        let first = run("$orbitNumbers = 1..4", true);
+        assert!(first.contains("Exit code: 0"), "{first}");
+        let sum = run("($orbitNumbers | Measure-Object -Sum).Sum", false);
+        assert!(sum.contains("10\nExit code: 0"), "{sum}");
+        let failure = run("Get-Item -LiteralPath (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))", false);
+        assert!(failure.contains("Exit code: 1"), "{failure}");
+        let native = run("cmd /c exit 7", false);
+        assert!(native.contains("Exit code: 7"), "{native}");
+        let recovered = run("'recovered'", false);
+        assert!(recovered.contains("recovered\nExit code: 0"), "{recovered}");
+    }
+}
+#[cfg(all(test, windows))]
+#[path = "../../tests/desktop_probe.rs"]
+mod desktop_probe;

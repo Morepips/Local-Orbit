@@ -1,5 +1,9 @@
 ﻿$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$act = $env:LOCAL_ORBIT_UIA_ACTION
+$app = $env:LOCAL_ORBIT_UIA_APP
+# Named window inspection needs no native input helpers.
+if ($act -ne 'list' -or -not $app) {
 Add-Type @"
 using System; using System.Runtime.InteropServices;
 public class JW {
@@ -12,16 +16,17 @@ public class JW {
   [DllImport("user32.dll")] public static extern void mouse_event(int f, int x, int y, int d, int e);
 }
 "@
-$act  = $env:LOCAL_ORBIT_UIA_ACTION
+}
 $name = $env:LOCAL_ORBIT_UIA_NAME
-$app  = $env:LOCAL_ORBIT_UIA_APP
 $AE   = [System.Windows.Automation.AutomationElement]
 $TS   = [System.Windows.Automation.TreeScope]
 $True_ = [System.Windows.Automation.Condition]::TrueCondition
 
+if ($act -eq 'spotify_play') {
 [void][Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+}
 function Await($op, $type) { $t = $asTaskGeneric.MakeGenericMethod($type).Invoke($null, @($op)); $t.Wait(-1) | Out-Null; $t.Result }
 function Get-Media {
   try {
@@ -38,7 +43,7 @@ function Get-Media {
 }
 function Get-Win($a) {
   if ($a) {
-    $pr = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName -like "*$a*" -or $_.MainWindowTitle -like "*$a*") } | Select-Object -First 1
+    $pr = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName.IndexOf($a, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.MainWindowTitle.IndexOf($a, [StringComparison]::OrdinalIgnoreCase) -ge 0) } | Select-Object -First 1
     if ($pr) { return $AE::FromHandle($pr.MainWindowHandle) }
     return $null
   }
@@ -53,13 +58,22 @@ function Focus-Win($w) {
   Start-Sleep -Milliseconds 150
 }
 function Find-Named($w, $n) {
-  $cond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $n, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
-  $r = $w.FindFirst($TS::Descendants, $cond)
-  if ($r) { return $r }
-  foreach ($e in $w.FindAll($TS::Descendants, $True_)) {
-    if ($e.Current.Name -like "*$n*" -and $e.Current.IsEnabled -and -not $e.Current.IsOffscreen) { return $e }
+  if ([string]::IsNullOrWhiteSpace($n)) { return $null }
+  $exact = [System.Windows.Automation.PropertyCondition]::new($AE::NameProperty, $n, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
+  $matches = $w.FindAll($TS::Descendants, $exact)
+  foreach ($e in $matches) {
+    if ($e.Current.IsEnabled -and -not $e.Current.IsOffscreen) { return $e }
   }
-  return $null
+  # A hidden or disabled exact match must not redirect a click to another control.
+  if ($matches.Count) { throw 'Matching control is disabled or offscreen.' }
+  $candidate = $null
+  foreach ($e in $w.FindAll($TS::Descendants, $True_)) {
+    if ($e.Current.Name.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $e.Current.IsEnabled -and -not $e.Current.IsOffscreen) {
+      if ($candidate) { throw 'Several controls match. Use the full control name.' }
+      $candidate = $e
+    }
+  }
+  return $candidate
 }
 function Press($e) {
   $pat = $null
@@ -67,7 +81,11 @@ function Press($e) {
   if ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) { $pat.Select(); return 'select' }
   if ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) { $pat.Toggle(); return 'toggle' }
   $r = $e.Current.BoundingRectangle
-  [JW]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) | Out-Null
+  if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { throw 'Control has no clickable bounds.' }
+  $point = [System.Windows.Point]::new([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+  $hit = $AE::FromPoint($point)
+  if (-not $hit -or -not $AE::Equals($hit, $e)) { throw 'Control is covered or moved. Inspect the window again.' }
+  if (-not [JW]::SetCursorPos($point.X, $point.Y)) { throw 'Could not move the pointer.' }
   [JW]::mouse_event(2, 0, 0, 0, 0); [JW]::mouse_event(4, 0, 0, 0, 0)
   return 'mouse'
 }
@@ -85,17 +103,28 @@ try {
       if ($app) { Focus-Win $w }
       $e = Find-Named $w $name
       if (-not $e) { 'NOTFOUND element: ' + $name + '. Try list_elements, or capture_screen as a last resort.'; break }
+      $label = $e.Current.Name
       $how = Press $e
-      'OK clicked ' + $e.Current.Name + ' via ' + $how
+      'OK clicked ' + $label + ' via ' + $how
     }
     'list' {
       $w = Get-Win $app
       if (-not $w) { 'NOTFOUND window: ' + $app; break }
-      $types = 'Button','Hyperlink','TabItem','MenuItem','Edit','CheckBox','RadioButton','ComboBox'
+      $types = 'Button','Hyperlink','TabItem','MenuItem','Edit','CheckBox','RadioButton','ComboBox','Pane'
+      # Filter in UI Automation before crossing the process boundary.
+      $filters = foreach ($type in $types) {
+        [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::$type)
+      }
+      $condition = [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]$filters)
       $out = @()
-      foreach ($e in $w.FindAll($TS::Descendants, $True_)) {
+      foreach ($e in $w.FindAll($TS::Descendants, $condition)) {
         $ty = $e.Current.ControlType.ProgrammaticName -replace 'ControlType\.', ''
-        if ($types -contains $ty -and $e.Current.Name -and -not $e.Current.IsOffscreen) {
+        # Legacy Windows Forms buttons sometimes expose only a generic Pane.
+        if ($ty -eq 'Pane') {
+          if ($e.Current.ClassName -notmatch '^WindowsForms[0-9.]+\.BUTTON\.') { continue }
+          $ty = 'Button'
+        }
+        if ($e.Current.Name -and -not $e.Current.IsOffscreen) {
           $out += ('{0}: {1}' -f $ty, $e.Current.Name)
           if ($out.Count -ge 40) { break }
         }

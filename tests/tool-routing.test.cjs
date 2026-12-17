@@ -34,7 +34,9 @@ test('explicit scope excludes alternate command and file tools', () => {
   for (const name of ['grep_files','multi_edit','background','git_read']) {
     assert.equal(allowed('Use only GUI', name), false);
   }
-  assert.equal(allowed('Use file tools only', 'capture_screen'), false);
+  for (const name of ['capture_screen', 'app_state', 'watch_chat', 'read_window']) {
+    assert.equal(allowed('Use file tools only', name), false);
+  }
   assert.equal(allowed('Use file tools only', 'read_file'), true);
 });
 test('read-only shell pipelines count toward the loop limit', () => {
@@ -53,16 +55,16 @@ test('approval cards make the home folder and relative paths explicit', () => {
 
 test('automatic recall respects tool scope and passes matching notes as background', async () => {
   const calls = [];
-  const code = '(async () => {' + section("let recalled = '';", 'window.orbitStepNo = 0;') +
+  const code = section('function personalMemoryAllowed(', 'function learningPrompt(') + '(async () => {' + section("let recalled = '';", 'window.orbitStepNo = 0;') +
     'const rules = []; ' + section('if (recalled) rules.push(', 'if (isWeatherRequest) rules.push(') + 'return rules; })()';
   const run = options => vm.runInNewContext(code, {
-    noTools: false, excludedTools: [], currentRequest: 'Could Orbit rebuild?', generation: 3,
+    learning: {memoryEnabled:true}, incognitoChat:false, noTools: false, excludedTools: [], currentRequest: 'Could Orbit rebuild?', generation: 3,
     invoke: async (name, payload) => {
       calls.push([name, payload.name, JSON.parse(payload.arguments), payload.turnId]);
       return '#8: Close Orbit before rebuilding.';
     }, ...options
   });
-  for (const options of [{noTools:true}, {excludedTools:['memory']}]) {
+  for (const options of [{learning:{memoryEnabled:false}}, {incognitoChat:true}, {noTools:true}, {excludedTools:['memory']}]) {
     assert.equal((await run(options)).length, 0);
   }
   assert.equal(calls.length, 0);
@@ -73,4 +75,51 @@ test('automatic recall respects tool scope and passes matching notes as backgrou
   for (const invoke of [async () => 'No matching memories.', async () => {throw Error('offline');}]) {
     assert.equal((await run({invoke})).length, 1);
   }
+});
+
+test('window approval distinguishes a field edit from a submission', () => {
+  vm.runInContext(section('function toolTitle(', 'function createToolGroup('), context);
+  const card = (name, args) => context.toolTitle({function:{name,arguments:JSON.stringify(args)}});
+  assert.equal(card('read_window', {}).detail, 'Foreground window');
+  const args = {window_title:'Orders',control_name:'Reference',text:'Example'};
+  const edit = card('set_window_text', args);
+  assert.match(edit.detail, /Orders\nField: Reference\nSubmit: No\n\nExample/);
+  assert.match(edit.warning, /without submitting/);
+  assert.match(card('set_window_text', {...args,submit:true}).warning, /submits them/);
+});
+
+test('history is opt-in and excludes incognito chats and raw memory data', () => {
+  assert.match(src, /let saveHistory = false/);
+  assert.match(src, /let learning = \{ memoryEnabled: false/);
+  let writes = 0;
+  const state = {incognitoChat:false, saveHistory:false, currentChatId:'a', chats:[],
+    persistHistory:()=>writes++, orbitTitleOf:s=>s, messages:[
+      {role:'system',content:'private prompt'}, {role:'user',content:'hello'},
+      {role:'assistant',tool_calls:[{id:'m',function:{name:'memory',arguments:'private query'}}]},
+      {role:'tool',tool_call_id:'m',content:'private result'}]};
+  vm.runInNewContext(section('function saveCurrentChat()', 'function renderHistory()'), state);
+  state.saveCurrentChat();
+  state.saveHistory = state.incognitoChat = true;
+  state.saveCurrentChat();
+  assert.equal(writes, 0);
+  state.incognitoChat = false;
+  state.saveCurrentChat();
+  assert.equal(writes, 1);
+  assert.equal(state.chats[0].title, 'hello');
+  assert.doesNotMatch(JSON.stringify(state.chats), /private/);
+  assert.equal(state.messages.at(-1).content, 'private result');
+});
+
+test('reuse prior context within a turn while refreshing tool results', async () => {
+  let calls = 0;
+  const state = {messages:[{role:'system'}, {role:'user',content:'check'}],
+    conversationGeneration:1, withEarlierTurns:user=>user, recentConversation:async()=>{calls++; return [];}};
+  vm.runInNewContext(section('async function recentAgentContext(', 'function isLocalEndpoint('), state);
+  const cache = {};
+  await state.recentAgentContext(1, '', 1, cache);
+  state.messages.push({role:'tool',content:'fresh'});
+  assert.equal((await state.recentAgentContext(1, '', 1, cache)).at(-1).content, 'fresh');
+  assert.equal(calls, 1);
+  state.conversationGeneration++;
+  await assert.rejects(state.recentAgentContext(1, '', 1, cache), /Conversation changed/);
 });

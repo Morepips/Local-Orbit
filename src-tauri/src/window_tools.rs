@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 pub const NAMES: [&str; 2] = ["app_state", "watch_chat"];
 pub fn is_window_tool(n: &str) -> bool { NAMES.contains(&n) }
 pub fn definitions() -> Vec<Value> { vec![
-    json!({"type":"function","function":{"name":"app_state","description":"What is on screen: open app windows (process: title). Optional window = part of a title to also read that window's newest text.","parameters":{"type":"object","properties":{"window":{"type":"string"},"chars":{"type":"integer"}}}}}),
+    json!({"type":"function","function":{"name":"app_state","description":"List open windows only when the target is unknown. For a known title use read_window or inspect_desktop directly. Optional window restricts this read to one title.","parameters":{"type":"object","properties":{"window":{"type":"string"},"chars":{"type":"integer"}}}}}),
     json!({"type":"function","function":{"name":"watch_chat","description":"Read the newest accessible text from another app window. Supply part of its title. Orbit only reads other apps through this tool.","parameters":{"type":"object","properties":{"window":{"type":"string"},"chars":{"type":"integer"}},"required":["window"]}}}),
 ] }
 pub fn tail_chars(s: &str, n: usize) -> String {
@@ -24,7 +24,8 @@ fn windows_list() -> Result<String, String> {
 pub fn run(name: &str, args: &Value) -> Result<String, String> {
     let w = args.get("window").and_then(Value::as_str).map(str::trim).unwrap_or("");
     match name {
-        "app_state" => { let mut o = format!("Open windows:\n{}", windows_list()?); if !w.is_empty() { o.push_str("\n\n"); o.push_str(&read(w, wanted(args))?); } Ok(o) }
+        "app_state" if w.is_empty() => Ok(format!("Open windows:\n{}", windows_list()?)),
+        "app_state" => crate::read_window_contents(w, 0, false, None, true),
         "watch_chat" => { if w.is_empty() { return Err("Provide part of the window title in window.".into()); } read(w, wanted(args)) }
         _ => Err(format!("Unknown window tool: {name}")),
     }

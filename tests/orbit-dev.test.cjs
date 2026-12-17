@@ -124,3 +124,25 @@ for (const rounds of [6,9,40]) test('preserve protocol and source history at '+r
  assert.equal(messages.at(-1).content.length,12000);
  await assert.rejects(env.recentAgentContext(1,'',3),/Conversation changed/);
 });
+test('returning to Orbit only guards Send after a file picker', () => {
+  const code = fs.readFileSync(__dirname + '/../frontend/attachments.js','utf8');
+  const start = code.indexOf('let picking = false');
+  const end = code.indexOf("picker.addEventListener('change', () =>", start);
+  assert.ok(start >= 0 && end > start);
+  let now = 1000;
+  const events = () => ({addEventListener(name, fn) { this[name] = fn; }});
+  const window = events(), picker = events();
+  vm.runInNewContext(code.slice(start,end), {window, picker, document: events(), Date:{now:()=>now}});
+  window.focus();
+  assert.equal(window.orbitPickerGuard(), false);
+  picker.click();
+  assert.equal(window.orbitPickerGuard(), true);
+  window.focus();
+  assert.equal(window.orbitPickerGuard(), true);
+  now += 810;
+  window.focus();
+  assert.equal(window.orbitPickerGuard(), false);
+  picker.click();
+  picker.cancel();
+  assert.equal(window.orbitPickerGuard(), true);
+});
