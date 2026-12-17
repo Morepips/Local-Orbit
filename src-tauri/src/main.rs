@@ -2032,17 +2032,53 @@ fn copy_last_code_block(title_filter: &str) -> Option<String> { if !CLIP_OK.load
     if block.is_empty() { None } else { Some(block) }
 }
 
-/// Only inspect the current reply after stripping its trailing UI controls.
+fn relay_latest_reply(text: &str) -> Vec<&str> {
+    let mut reply = Vec::new();
+    let mut boundary = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("Orbit relay result: [1 of ") {
+            reply.clear();
+            boundary = false;
+            continue;
+        }
+        if matches!(line, "Retry" | "[Button] Retry") {
+            boundary = true;
+            continue;
+        }
+        let label = line.strip_prefix("[Button] ").unwrap_or(line).to_ascii_lowercase();
+        if line.chars().all(|c| c == '\u{fffc}') || matches!(label.as_str(),
+            "upgrade" | "dismiss" | "copy" | "read aloud" | "good response" |
+            "bad response" | "copy to clipboard" | "just now") {
+            continue;
+        }
+        if boundary {
+            reply.clear();
+            boundary = false;
+        }
+        reply.push(line);
+    }
+    reply
+}
+
 fn relay_asks_user(text: &str) -> bool {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let end = lines.iter().rposition(|line| *line == "Retry").unwrap_or(lines.len());
-    let start = lines[..end].iter().rposition(|line| *line == "Retry").map_or(0, |i| i + 1);
-    let controls = ["upgrade", "dismiss", "copy", "read aloud", "good response", "bad response", "copy to clipboard", "just now"];
-    lines[start..end].iter().rev().map(|line| line.to_ascii_lowercase())
-        .filter(|line| !line.is_empty() && !controls.contains(&line.as_str()) && !line.chars().all(|c| c == '\u{fffc}'))
-        .take(6)
-        .any(|line| line.ends_with('?') || ["do you want", "would you like", "reply with", "let me know", "wait for"]
-            .iter().any(|prefix| line.starts_with(prefix)))
+    relay_latest_reply(text).iter().rev().take(6).any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.ends_with('?') || ["do you want", "would you like", "reply with", "let me know", "wait for"]
+            .iter().any(|prefix| line.starts_with(prefix))
+    })
+}
+
+// Consume an exact preview once. A stale or missing preview only produces a new preview.
+type RelayPreviews = HashMap<isize, (Option<u64>, Vec<String>)>;
+
+fn relay_needs_preview(
+    previews: &mut RelayPreviews, key: isize, turn: Option<u64>, pending: &[String], run: bool,
+) -> bool {
+    if run && previews.remove(&key).is_some_and(|(id, blocks)| id == turn && blocks == pending) {
+        return false;
+    }
+    previews.insert(key, (turn, pending.to_vec()));
+    true
 }
 
 fn relay_window_busy(text: &str) -> bool {
@@ -2102,7 +2138,7 @@ fn copy_code_blocks(title_filter: &str) -> Vec<String> {
 #[cfg(windows)]
 fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool, state: &AgentState) -> Result<String, String> {
     use std::collections::{HashMap, VecDeque};
-    type RelayCommands = (HashMap<isize, String>, VecDeque<(isize, String)>);
+    type RelayCommands = (RelayPreviews, VecDeque<(isize, String)>);
     static COMMANDS: OnceLock<std::sync::Mutex<RelayCommands>> = OnceLock::new();
     let commands = COMMANDS.get_or_init(|| std::sync::Mutex::new((HashMap::new(), VecDeque::new())));
     let deadline = Instant::now() + Duration::from_secs(wait_secs.clamp(5, 240));
@@ -2114,38 +2150,34 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
             return Ok(format!("USAGE LIMIT: the other window reports \"{banner}\". Stop the relay and report the limit and reset time."));
         }
         if !relay_window_busy(&text) {
-            if text.lines().rev().take(12).any(|line| line.trim() == "ORBIT-DONE") {
+            if relay_latest_reply(&text).last() == Some(&"ORBIT-DONE") {
                 return Ok("The other window said ORBIT-DONE. The relay is finished.".into());
             }
             if relay_asks_user(&text) {
+                commands.lock().unwrap_or_else(|e| e.into_inner()).0.remove(&key);
                 return Ok(format!("The other window is asking the user something. Nothing ran.\n{}", last_chars(&text, 1200)));
             }
-            // Only the newest reply counts: everything after the last relay result.
-            let fresh = text.rfind("Orbit relay result: [1 of").map_or(text.as_str(), |i| &text[i..]);
-            let mut blocks: Vec<String> = Vec::new();
-            if blocks.is_empty() {
-                CLIP_OK.store(relay_full_access(state) || *CLIP_ASK.get_or_init(|| relay_user_allows("Let the relay use your text clipboard to read code blocks?")), std::sync::atomic::Ordering::SeqCst);
-                blocks = copy_code_blocks(&title);
-            }
+            let allowed = relay_full_access(state) || *CLIP_ASK.get_or_init(||
+                relay_user_allows("Let the relay use your text clipboard to read code blocks?"));
+            if !allowed { return Ok("Clipboard access declined. Nothing ran.".into()); }
+            CLIP_OK.store(true, std::sync::atomic::Ordering::SeqCst);
+            let blocks = copy_code_blocks(&title);
             let mut store = commands.lock().unwrap_or_else(|e| e.into_inner());
             let pending: Vec<String> = blocks
                 .into_iter()
-                .filter(|b| b.trim_start().starts_with("# orbit-run")) .filter(|b| !store.1.iter().any(|(window, previous)| *window == key && previous == b))
+                .filter(|b| b.lines().next().is_some_and(|line| line.trim() == "# orbit-run"))
+                .filter(|b| !store.1.iter().any(|(window, previous)| *window == key && previous == b))
                 .take(8)
                 .collect();
             if pending.is_empty() {
-                if run { return Ok("Every command in that message was already handled. Nothing ran.".into()); }
+                store.0.remove(&key);
+                if run { return Ok("No new marked command could be read. Nothing ran.".into()); }
+            } else if relay_needs_preview(&mut store.0, key, state.turn_id, &pending, run) {
+                let list = pending.iter().enumerate().map(|(i, b)| format!("[{} of {}]\n{b}", i + 1, pending.len())).collect::<Vec<_>>().join("\n\n");
+                let reason = if run { " Missing or changed preview. Review these commands again." } else { "" };
+                return Ok(format!("NOT RUN YET.{reason} Call relay_round with run=true only after reviewing this preview.\nLatest reply:\n{}\n\nCommands in order:\n{list}", last_chars(&relay_latest_reply(&text).join("\n"), 1200)));
             } else {
-                let joined = pending.join("\n<<<ORBIT_SPLIT>>>\n");
-                if !run {
-                    store.0.insert(key, joined);
-                    let list = pending.iter().enumerate().map(|(i, b)| format!("[{} of {}]\n{b}", i + 1, pending.len())).collect::<Vec<_>>().join("\n\n");
-                    return Ok(format!("NOT RUN YET. End of that window:\n{}\n\nCommands in order:\n{list}", last_chars(&text, 1200)));
-                } else if store.0.remove(&key).as_deref() == Some(joined.as_str()) {
-                    break (key, title, pending);
-                } else {
-                    return Ok("The commands changed or were not previewed. Nothing ran. Preview the current commands before asking to run them.".into());
-                }
+                break (key, title, pending);
             }
         }
         if Instant::now() >= deadline {
@@ -2164,7 +2196,7 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
         }
         state.require_running_turn()?;
         let (current, current_text, handle) = window_page_text(&target)?;
-        if handle != key || current != target || relay_usage_limit(&current_text).is_some() || relay_asks_user(&current_text) {
+        if handle != key || current != target || relay_usage_limit(&current_text).is_some() || relay_window_busy(&current_text) || relay_asks_user(&current_text) {
             report.push(format!("[{} of {total}] The relay window changed. Stopped. {} command(s) did not run.", i + 1, total - i));
             break;
         }
@@ -4663,6 +4695,26 @@ mod relay_intent_tests {
     fn relay_asks_user_looks_only_at_the_end() {
         assert!(relay_asks_user("Done.\nDo you want to run this?\nCopy\nRead aloud\nRetry"));
         assert!(!relay_asks_user("why? it looped.\na\nb\nc\nd\ne\nrun it\nRetry"));
+    }
+    #[test]
+    fn relay_discards_old_questions_but_keeps_current_ones() {
+        assert!(!relay_asks_user("Proceed?\nOrbit relay result: [1 of 1] why?\nNext step\nRetry"));
+        assert!(!relay_asks_user("Proceed?\nRetry\nNext step\nCopy"));
+        assert!(relay_asks_user("Done\nRetry\nProceed?\n[Button] Retry\nCopy"));
+        assert!(relay_asks_user("Orbit relay result: [1 of 1] OK\nProceed?\nRetry\nDismiss"));
+    }
+    #[test]
+    fn relay_preview_is_exact_window_bound_and_single_use() {
+        let mut previews = HashMap::new();
+        let a = vec!["# orbit-run\nGet-Date".to_string()];
+        let b = vec!["# orbit-run\nGet-Location".to_string()];
+        assert!(relay_needs_preview(&mut previews, 1, Some(1), &a, false));
+        assert!(relay_needs_preview(&mut previews, 2, Some(1), &a, true));
+        assert!(relay_needs_preview(&mut previews, 1, Some(2), &a, true));
+        assert!(relay_needs_preview(&mut previews, 1, Some(1), &a, true));
+        assert!(relay_needs_preview(&mut previews, 1, Some(1), &b, true));
+        assert!(!relay_needs_preview(&mut previews, 1, Some(1), &b, true));
+        assert!(relay_needs_preview(&mut previews, 1, Some(1), &b, true));
     }
     #[test]
     fn relay_stops_at_usage_banners() {
