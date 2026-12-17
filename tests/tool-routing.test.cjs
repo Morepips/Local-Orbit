@@ -50,3 +50,27 @@ test('approval cards make the home folder and relative paths explicit', () => {
   assert.equal(context.approvalPath('~/src'), 'Home/src');
   assert.equal(context.approvalPath('D:/src'), 'D:/src');
 });
+
+test('automatic recall respects tool scope and passes matching notes as background', async () => {
+  const calls = [];
+  const code = '(async () => {' + section("let recalled = '';", 'window.orbitStepNo = 0;') +
+    'const rules = []; ' + section('if (recalled) rules.push(', 'if (isWeatherRequest) rules.push(') + 'return rules; })()';
+  const run = options => vm.runInNewContext(code, {
+    noTools: false, excludedTools: [], currentRequest: 'Could Orbit rebuild?', generation: 3,
+    invoke: async (name, payload) => {
+      calls.push([name, payload.name, JSON.parse(payload.arguments), payload.turnId]);
+      return '#8: Close Orbit before rebuilding.';
+    }, ...options
+  });
+  for (const options of [{noTools:true}, {excludedTools:['memory']}]) {
+    assert.equal((await run(options)).length, 0);
+  }
+  assert.equal(calls.length, 0);
+  const rules = await run({});
+  assert.deepEqual(calls, [['execute_agent_tool', 'memory', {action:'recall', query:'orbit rebuild'}, 3]]);
+  assert.match(rules[0], /background facts.*\n#8: Close Orbit/);
+  assert.match(rules[1], /only after memory confirms success/);
+  for (const invoke of [async () => 'No matching memories.', async () => {throw Error('offline');}]) {
+    assert.equal((await run({invoke})).length, 1);
+  }
+});
