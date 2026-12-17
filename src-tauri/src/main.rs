@@ -2080,9 +2080,9 @@ fn relay_latest_reply(text: &str) -> Vec<&str> {
 }
 
 fn relay_asks_user(text: &str) -> bool {
-    relay_latest_reply(text).iter().rev().take(6).any(|line| {
+    relay_latest_reply(text).iter().rev().take(1).any(|line| {
         let line = line.to_ascii_lowercase();
-        line.ends_with('?') || ["do you want", "would you like", "reply with", "let me know", "wait for"]
+        line.ends_with('?') || ["do you want", "would you like", "reply with"]
             .iter().any(|prefix| line.starts_with(prefix))
     })
 }
@@ -2155,7 +2155,7 @@ fn copy_code_blocks(title_filter: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool, state: &AgentState) -> Result<String, String> {
+fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool, step: u64, reason: &str, state: &AgentState) -> Result<String, String> {
     use std::collections::{HashMap, VecDeque};
     type RelayCommands = (RelayPreviews, VecDeque<(isize, String)>);
     static COMMANDS: OnceLock<std::sync::Mutex<RelayCommands>> = OnceLock::new();
@@ -2182,80 +2182,101 @@ fn relay_round(title_filter: &str, control_name: &str, wait_secs: u64, run: bool
             CLIP_OK.store(true, std::sync::atomic::Ordering::SeqCst);
             let blocks = copy_code_blocks(&title);
             let mut store = commands.lock().unwrap_or_else(|e| e.into_inner());
-            let pending: Vec<String> = blocks
-                .into_iter()
-                .filter(|b| b.lines().next().is_some_and(|line| line.trim() == "# orbit-run"))
-                .filter(|b| !store.1.iter().any(|(window, previous)| *window == key && previous == b))
-                .take(8)
-                .collect();
+            let pending: Vec<String> = blocks.into_iter().take(8).collect();
             if pending.is_empty() {
                 store.0.remove(&key);
-                if run { return Ok("No new marked command could be read. Nothing ran.".into()); }
-            } else if !relay_full_access(state) && relay_needs_preview(&mut store.0, key, state.turn_id, &pending, run) {
+                if run { return Ok("No code block found in the newest reply. Nothing ran.".into()); }
+            } else if relay_needs_preview(&mut store.0, key, state.turn_id, &pending, run) {
                 let list = pending.iter().enumerate().map(|(i, b)| format!("[{} of {}]\n{b}", i + 1, pending.len())).collect::<Vec<_>>().join("\n\n");
-                let reason = if run { " Missing or changed preview. Review these commands again." } else { "" };
-                return Ok(format!("NOT RUN YET.{reason} Call relay_round with run=true only after reviewing this preview.\nLatest reply:\n{}\n\nCommands in order:\n{list}", last_chars(&relay_latest_reply(&text).join("\n"), 1200)));
+                return Ok(format!("NOT RUN YET. Read the whole reply, state your plan, then call with run=true, step and reason.\nLatest reply:\n{}\n\nBlocks:\n{list}", last_chars(&relay_latest_reply(&text).join("\n"), 2000)));
             } else {
                 break (key, title, pending);
             }
         }
         if Instant::now() >= deadline {
-            return Ok("No new command appeared. Nothing ran. Stop if the other window is still busy or has reached its usage limit.".into());
+            return Ok("No code block found in the newest reply. Nothing ran.".into());
         }
         std::thread::sleep(Duration::from_millis(1500));
     };
 
+    static PROGRESS: OnceLock<std::sync::Mutex<HashMap<isize, (Vec<String>, usize, Vec<String>)>>> = OnceLock::new();
+    let progress_store = PROGRESS.get_or_init(Default::default);
     let total = queue.len();
-    let mut report: Vec<String> = Vec::new();
-    let mut attempted = 0;
-    for (i, block) in queue.iter().enumerate() {
+    let mut progress = progress_store.lock().unwrap_or_else(|e| e.into_inner()).remove(&key)
+        .filter(|p| p.0 == queue)
+        .unwrap_or_else(|| (queue.clone(), 0, Vec::new()));
+    let step = step as usize;
+    let reason = reason.trim();
+    let mut finished = step == 0;
+    let mut last_output = String::new();
+
+    if reason.is_empty() || (step != 0 && (step <= progress.1 || step > total)) {
+        let next = progress.1 + 1;
+        commands.lock().unwrap_or_else(|e| e.into_inner()).0.insert(key, (state.turn_id, queue.clone()));
+        progress_store.lock().unwrap_or_else(|e| e.into_inner()).insert(key, progress);
+        return Ok(format!("Nothing ran. Give a reason, and a step from {next} to {total}, or step 0 to stop and report."));
+    }
+
+    if step == 0 {
+        progress.2.push(format!("Stopped after step {} of {total}: {reason}", progress.1));
+    } else {
         state.require_running_turn()?;
-        if !relay_read_only(block) && !relay_full_access(state) && !relay_user_allows(block) {
-            report.push(format!("[{} of {total}] The user said No to this command, or it was too long to approve. Stopped. {} later command(s) did not run.", i + 1, total - i - 1));
-            break;
+        let block = &queue[step - 1];
+        if step > progress.1 + 1 {
+            progress.2.push(format!("Skipped step(s) {} to {}: {reason}", progress.1 + 1, step - 1));
         }
-        state.require_running_turn()?;
-        let (current, current_text, handle) = window_page_text(&target)?;
-        if handle != key || current != target || relay_usage_limit(&current_text).is_some() || relay_window_busy(&current_text) || relay_asks_user(&current_text) {
-            report.push(format!("[{} of {total}] The relay window changed. Stopped. {} command(s) did not run.", i + 1, total - i));
-            break;
-        }
-        RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay ran a {} character command", block.chars().count()));
-        attempted += 1;
-        let (output, ok) = match shell_tool::run(block, 240, false) {
-            Ok(text) => (text, true),
-            Err(text) => (text, false),
-        };
-        {
-            let mut store = commands.lock().unwrap_or_else(|e| e.into_inner());
-            store.1.push_back((key, block.clone()));
-            while store.1.len() > 200 { store.1.pop_front(); }
-        }
-        let failed = !ok || output.lines().rev().find(|l| l.trim_start().starts_with("Exit code:")).is_some_and(|l| l.trim() != "Exit code: 0");
-        let kept: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
-        let skip = kept.len().saturating_sub(300);
-        let tail = kept[skip..].iter().map(|line| line.chars().take(300).collect::<String>()).collect::<Vec<_>>().join(" | ");
-        report.push(format!("[{} of {total}] {}", i + 1, last_chars(&tail, 10000)));
-        if failed && i + 1 < total {
-            report.push(format!("Stopped after a failure. {} later command(s) did not run.", total - i - 1));
-            break;
+        let already = commands.lock().unwrap_or_else(|e| e.into_inner()).1.iter().any(|(window, previous)| *window == key && previous == block);
+        if already {
+            progress.2.push(format!("[{step} of {total}] Already ran earlier, not repeated."));
+            finished = true;
+        } else if !relay_read_only(block) && !relay_user_allows(block) {
+            progress.2.push(format!("[{step} of {total}] The user said No, or it was too long to approve."));
+            finished = true;
+        } else {
+            state.require_running_turn()?;
+            let (current, current_text, handle) = window_page_text(&target)?;
+            if handle != key || current != target || relay_usage_limit(&current_text).is_some() || relay_window_busy(&current_text) || relay_asks_user(&current_text) {
+                return Ok("The relay window changed. Nothing ran.".into());
+            }
+            RELAY_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("Relay ran a {} character command", block.chars().count()));
+            let (output, ok) = match shell_tool::run(block, 240, false) {
+                Ok(text) => (text, true),
+                Err(text) => (text, false),
+            };
+            {
+                let mut store = commands.lock().unwrap_or_else(|e| e.into_inner());
+                store.1.push_back((key, block.clone()));
+                while store.1.len() > 200 { store.1.pop_front(); }
+            }
+            let failed = !ok || output.lines().rev().find(|l| l.trim_start().starts_with("Exit code:")).is_some_and(|l| l.trim() != "Exit code: 0");
+            let kept: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
+            let skip = kept.len().saturating_sub(300);
+            let tail = kept[skip..].iter().map(|line| line.chars().take(300).collect::<String>()).collect::<Vec<_>>().join(" | ");
+            last_output = last_chars(&tail, 10000);
+            progress.2.push(format!("[{step} of {total}] (why: {reason}) {last_output}"));
+            if failed { progress.2.push("That step failed, so nothing after it ran.".into()); }
+            progress.1 = step;
+            finished = failed || step == total;
         }
     }
-    let message = format!("Orbit relay result: {}", report.join(" || ")).replace("ORBIT-", "ORBIT_");
 
+    if !finished {
+        commands.lock().unwrap_or_else(|e| e.into_inner()).0.insert(key, (state.turn_id, queue.clone()));
+        progress_store.lock().unwrap_or_else(|e| e.into_inner()).insert(key, progress);
+        return Ok(format!("Ran step {step} of {total}. Nothing has been sent back yet. Output:\n{last_output}\n\nDecide whether the next step still makes sense. Call again with run=true, step and reason, or step=0 and why you are stopping."));
+    }
+
+    let message = format!("Orbit relay result: [1 of {total}] report || {}", progress.2.join(" || ")).replace("ORBIT-", "ORBIT_");
     state.require_running_turn()?;
     let (current, _, handle) = window_page_text(&target)?;
     if handle != key || current != target {
         return Err("The relay window changed. The command result was not sent.".into());
     }
     let sent = set_window_text(&target, control_name, &message, true, state)?;
-    Ok(format!(
-        "Attempted {attempted} of {total} command(s) in order. {sent}\nRound finished. Unless the user asked for one round only, call relay_round again to read the reply.",
-    ))
+    Ok(format!("{sent}\nReport sent. Unless the user asked for one round only, call relay_round again to read the reply."))
 }
-
 #[cfg(not(windows))]
-fn relay_round(_title_filter: &str, _control_name: &str, _wait_secs: u64, _run: bool, _state: &AgentState) -> Result<String, String> {
+fn relay_round(_title_filter: &str, _control_name: &str, _wait_secs: u64, _run: bool, _step: u64, _reason: &str, _state: &AgentState) -> Result<String, String> {
     Err("The relay needs Windows.".into())
 }
 
@@ -3462,7 +3483,7 @@ fn build_tool_definitions() -> Vec<Value> {
         json!({"type":"function","function":{"name":"inspect_desktop","description":"Inspect named UI controls. Pass the app name or a distinctive part of its current window title to inspect only that app; titles may change while using the app. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"read_window","description":"Read visible accessible text, document ranges, form values and controls. Omit window_title for the foreground window. Use capture_screen for visual content or missing text. Long windows come in pages: use offset to continue, or from_end true to read the newest text at the bottom, such as the latest chat message. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"offset":{"type":"integer"},"from_end":{"type":"boolean"}},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"set_window_text","description":"Write text straight into a text box of another app window, with no clicking, no keystrokes and no clipboard, and optionally press its Send button. Pass part of the window title and the text. control_name is optional; use it to pick a text box by name (read_window lists them as [Edit]). submit true presses the Send button after writing. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"text":{"type":"string"},"control_name":{"type":"string"},"submit":{"type":"boolean"}},"required":["window_title","text"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Call it first without run: it returns what the other window said and every new command in order, and runs nothing. Read the whole message, then call with run=true only if those commands are meant to be run now; the result is sent back there. Never retype the commands yourself, and never run them with run_shell. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"},"run":{"type":"boolean"}},"required":["window_title"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"relay_round","description":"One round of a relay with another chat window. Use it whenever the user wants to work with another chat window or agent, in any wording, with no special word needed. Call it first without run: it returns what the other window said and every new command in order, and runs nothing. Read the whole message, then run ONE block per call with run=true, step=its number and reason=why the message says to run it now. Never run examples or blocks the message says not to run. Read each output before choosing the next step. Use step=0 with a reason to stop early. The report is sent back after the last step, a failure or a stop. Never retype the commands yourself, and never run them with run_shell. Desktop control must be enabled.","parameters":{"type":"object","properties":{"window_title":{"type":"string"},"control_name":{"type":"string"},"wait_seconds":{"type":"integer"},"run":{"type":"boolean"},"step":{"type":"integer","minimum":0},"reason":{"type":"string"}},"required":["window_title"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_ui_element","description":"Activate or focus one exact named Windows UI Automation control. Inspect first. window_title may be the app name or a distinctive title substring. If a name repeats, select its exact control_type and 0-based match_index from the inspection output. Desktop control must be enabled.","parameters":{"type":"object","properties":{"name":{"type":"string"},"window_title":{"type":"string"},"control_type":{"type":"string"},"match_index":{"type":"integer","minimum":0}},"required":["name"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"move_mouse","description":"Move the mouse to preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"click_mouse","description":"Click at preview pixel coordinates from the latest capture_screen result. Requires the latest capture_id. Desktop control must be enabled.","parameters":{"type":"object","properties":{"capture_id":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"]}},"required":["capture_id","x","y"],"additionalProperties":false}}}),
@@ -3969,6 +3990,13 @@ fn execute_agent_tool_inner(
     app: &AppHandle,
 ) -> Result<String, String> {
     state.require_running_turn()?;
+    {
+        static RELAY_TURN: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+        let mut relay_turn = RELAY_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        if relay_guard_blocks(&mut relay_turn, state.turn_id, name.as_str()) {
+            return Err(format!("{name} is blocked because a relay started in this turn. Only relay_round may act. If it cannot continue, tell the user why and stop."));
+        }
+    }
     let computer_tool = matches!(
         name.as_str(),
         "open_youtube" | "open_spotify" | "focus_app" | "list_elements" | "click_element"
@@ -4138,7 +4166,7 @@ if ($exact.Count -eq 1) {{
                 .map_err(|_| "Could not prepare the screen capture.".into())
         }
         "inspect_desktop" => inspect_desktop_ui(args.get("window_title").and_then(Value::as_str)),
-        "relay_round" => relay_round(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(20), args.get("run").and_then(Value::as_bool).unwrap_or(false), state),
+        "relay_round" => relay_round(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(20), args.get("run").and_then(Value::as_bool).unwrap_or(false), args.get("step").and_then(Value::as_u64).unwrap_or(0), args.get("reason").and_then(Value::as_str).unwrap_or(""), state),
         "set_window_text" => set_window_text(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("control_name").and_then(Value::as_str).unwrap_or(""), args.get("text").and_then(Value::as_str).ok_or("Text is required.")?, args.get("submit").and_then(Value::as_bool).unwrap_or(false), state),
         "read_window" => read_window_contents(args.get("window_title").and_then(Value::as_str).unwrap_or(""), args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize, args.get("from_end").and_then(Value::as_bool).unwrap_or(false), None, true),
         "click_ui_element" => {
@@ -4986,3 +5014,30 @@ mod tool_smoke_tests {
 #[cfg(all(test, windows))]
 #[path = "../../tests/desktop_probe.rs"]
 mod desktop_probe;
+
+// Once relay_round is called, the model may not type, click or run commands itself for that turn.
+fn relay_guard_blocks(relay_turn: &mut Option<u64>, turn: Option<u64>, name: &str) -> bool {
+    if name == "relay_round" {
+        *relay_turn = turn;
+        return false;
+    }
+    turn.is_some() && *relay_turn == turn && matches!(
+        name,
+        "type_text" | "press_key" | "hotkey" | "set_window_text" | "click_element" | "click_ui_element"
+            | "click_mouse" | "run_shell" | "run_terminal" | "background"
+    )
+}
+
+#[cfg(test)]
+mod relay_guard_tests {
+    #[test]
+    fn input_tools_are_blocked_only_in_the_relay_turn() {
+        let mut relay_turn = None;
+        assert!(!super::relay_guard_blocks(&mut relay_turn, Some(1), "type_text"));
+        assert!(!super::relay_guard_blocks(&mut relay_turn, Some(1), "relay_round"));
+        assert!(super::relay_guard_blocks(&mut relay_turn, Some(1), "type_text"));
+        assert!(super::relay_guard_blocks(&mut relay_turn, Some(1), "run_shell"));
+        assert!(!super::relay_guard_blocks(&mut relay_turn, Some(1), "read_window"));
+        assert!(!super::relay_guard_blocks(&mut relay_turn, Some(2), "type_text"));
+    }
+}
