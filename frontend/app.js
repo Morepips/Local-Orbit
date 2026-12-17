@@ -1586,7 +1586,7 @@ async function runAgent(placeholder, generation, previousRequest = '') {
   if (route === 'gui' && /\b(?:gui only|only (?:the )?(?:windows (?:settings )?)?gui)\b/i.test(currentRequest)) {
     excludedTools.push(...projectActions, 'relay_round', 'search_web', 'read_public_page', 'get_weather');
   }
-  const initialExclusions = firstToolExclusions(route, excludedTools);
+  const initialExclusions = [...excludedTools];
   window.orbitStepNo = 0;
   const rules = [
     'You are Orbit, a local task assistant. ' + assistantGuidance + ' Use the smallest reliable sequence to complete the work. Verify the requested result before claiming success. If work is interrupted, report which steps finished and what remains.',
